@@ -16,11 +16,12 @@ rdmachine 的客户端和服务端之间有两条连接：
   │ ── TCP 连接 4100 ─────────────────────────────────────▶ │
   │ ◀═════════════ TLS 1.3 握手（服务端自签证书）══════════▶ │  客户端核对证书指纹（首次连接时让用户确认）
   │ ── hello {protocol, client_name, client_version} ─────▶ │
+  │ ── auth {method:"password", username, password} ──────▶ │  三条一起发，服务端一条一条处理
+  │ ── session_request {desktop} ─────────────────────────▶ │
   │ ◀── server_hello {protocol, server_name, auth_methods} ─ │
-  │ ── auth {method:"password", username, password} ──────▶ │  服务端用系统账号校验（PAM）
-  │ ◀── auth_result {ok:true} ───────────────────────────── │
-  │ ── session_request {desktop} ─────────────────────────▶ │  服务端按 desktop 建虚拟显示器，生成 key + auth_token，
-  │ ◀── session_ready {port, key, auth_token, desktop} ──── │  用 key 开 rdaccel Host 等待连接
+  │ ◀── auth_result {ok:true} ───────────────────────────── │  服务端用系统账号校验（PAM）
+  │ ◀── session_ready {port, key, auth_token, desktop} ──── │  按 desktop 建虚拟显示器，生成 key + auth_token，
+  │                                                          │  用 key 开 rdaccel Host 等待连接
   │                                                          │
   │ ══ rdaccel UDP：rda_udp_connect(host, port)，key 加密，auth_token 进 on_auth ══▶ │
   │ ◀══════════════════ 画面 / 光标 / 键鼠 / 剪贴板 ══════════════════════════════▶ │
@@ -30,6 +31,8 @@ rdmachine 的客户端和服务端之间有两条连接：
 ```
 
 控制连接在整个会话期间保持打开。任何一端关闭控制连接，另一端都要结束对应的 rdaccel 会话。
+
+**少等几个来回**（7.6.0）：顺利的回答不影响客户端接下来说什么，所以核对完指纹就把 `hello`、`auth`、`session_request` 一起发出去，再按顺序读三个回答；以前每条都等上一条的回答。服务端本来就一条一条按顺序处理，和以前的任何版本都能这样连。登录被拒（密码不对、限流）时，服务端先回 `auth_result`，再把跟在后面的 `session_request` 当成不该来的（`unexpected`）并关闭；客户端读到的是登录的结果，报告的错误和以前一样；版本不一致（`incompatible`）也一样。两端的控制连接都开了 `TCP_NODELAY`：握手的一步是几次小的写，TCP 默认（Nagle 算法）要等第一次被确认才发第二次，每次多等一个来回。从 TCP 连上到收到 `session_ready`，客户端等服务端的次数从 4 次减到 2 次（TLS 一次，三条消息一次；`core/tests/far_path.h` 的代理每个方向拖 50 毫秒，数出来的）；`TCP_NODELAY` 省下的没有测，本机上的确认立刻就到，代理看不出来。
 
 ## 多个网络出口
 
@@ -142,25 +145,25 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 ### ping / pong（双向）
 
-`{"type":"ping","id":<整数>}`，对方回同样 `id` 的 `pong`。心跳（3.1.0 起加快）：客户端每 2 秒发一次 ping，4 秒没收到服务端的任何消息就在画面上显示“连接中断”，12 秒就认为断开并自动重连；服务端 5 秒没收到消息就发 ping，15 秒收不到任何消息就断开。画面连接的保活由 rdaccel 自己负责。
+`{"type":"ping","id":<整数>}`，对方回同样 `id` 的 `pong`。心跳（3.1.0 起加快）：客户端每 2 秒发一次 ping，4 秒没收到服务端的任何消息就在画面上显示“连接中断”，12 秒就认为断开并自动重连；服务端 5 秒没收到消息就发 ping，15 秒收不到任何消息就断开。会话迁移期间服务端可能正在新的地方建桌面，半分钟不说话，客户端这时和连接时一样等 35 秒（`ClientOptions::session_timeout_ms`），也不显示“连接中断”（7.6.0；以前照旧是 4 秒和 12 秒）。画面连接的保活由 rdaccel 自己负责。
 
 ### bye（双向）
 
-`{"type":"bye","reason":"<原因>"}`，发完关闭。原因：`user_closed`（用户主动断开）、`server_shutdown`、`session_replaced`（另一个客户端登录后接管了会话，见下文“接管”）、`idle_timeout`、`console_changed`（被控 Mac 上换了另一个人登录，见“会话迁移”）、`server_disconnected`（被控端菜单里点了“断开当前连接”，客户端不自动重连）；客户端自己发现连接断了时是 `connection_lost` 或 `media_lost`（7.4.0；网络恢复得快，这条 `bye` 还能送到，见“断线后接着用”）。服务端停止时先发 `bye`（`server_shutdown`）再关连接，客户端据此自动重连。
+`{"type":"bye","reason":"<原因>"}`，发完关闭。原因：`user_closed`（用户主动断开）、`server_shutdown`、`session_replaced`（另一个客户端登录后接管了会话，见下文“接管”）、`idle_timeout`、`console_changed`（被控 Mac 上换了另一个人登录，见“会话迁移”）、`server_disconnected`（被控端菜单里点了“断开当前连接”，客户端不自动重连）；客户端自己发现连接断了时是 `connection_lost` 或 `media_lost`（7.4.0；网络恢复得快，这条 `bye` 还能送到，见“断线后接着用”）；登录成功而画面连接没建起来也是 `media_lost`，等不到 `session_ready` 是 `connection_lost`（7.6.0；以前都说 `user_closed`）。服务端停止时先发 `bye`（`server_shutdown`）再关连接，客户端据此自动重连。
 
 ### 接管
 
-会话进行中又有一个客户端登录并发 `session_request`：服务端给旧连接发 `bye`（`session_replaced`）并关闭，等它的会话结束（最多 5 秒），再为新连接开始会话；新连接不会收到 `busy`。自用场景下，这多半是同一个人换了一台电脑连。旧会话的桌面留给新连接用（见“断线后接着用”）。
+会话进行中又有一个客户端登录并发 `session_request`：服务端给旧连接发 `bye`（`session_replaced`）并关闭，等它的会话结束（最多 10 秒），再为新连接开始会话；新连接不会收到 `busy`。旧连接自己也还在等会话开始时（agent 没有回答），它不再等下去，回 `error`（`unavailable`），由新连接接着等（7.6.0）。自用场景下，这多半是同一个人换了一台电脑连。旧会话的桌面留给新连接用（见“断线后接着用”）。
 
 ### 断线后接着用
 
 7.4.0。网络断 10 秒以上，会话就结束了，客户端随后自动重连。以前虚拟屏跟着会话拆掉、重连时再建，窗口被系统挪到真实显示器上再挪回来，位置和大小都可能变。现在服务端把断线会话的桌面留 2 分钟（`MediaHostOptions::keep_desktop`），客户端回来就用原来那块，窗口都在原处。
 
-- **怎么算断线**（`SessionEnd::kCutOff`）：控制连接没有 `bye` 就没了；15 秒没有消息（`idle_timeout`）；被新连接接管；客户端的 `bye` 是 `connection_lost` 或 `media_lost`。用户关窗口（`user_closed`）、被控端点了断开、会话迁移、出错都算结束，桌面马上拆。7.3 及更早的客户端断线后也说 `user_closed`：网络在 15 秒之内恢复、这条 `bye` 送到了，桌面就留不住；断得更久没有影响。
+- **怎么算断线**（`SessionEnd::kCutOff`）：控制连接没有 `bye` 就没了；15 秒没有消息（`idle_timeout`）；被新连接接管；客户端的 `bye` 是 `connection_lost` 或 `media_lost`，包括重连时登录成功、画面却没连上的那次（7.6.0；以前它说 `user_closed`，留着的桌面就被拆了）。用户关窗口（`user_closed`）、被控端点了断开、会话迁移、出错都算结束，桌面马上拆。7.3 及更早的客户端断线后也说 `user_closed`：网络在 15 秒之内恢复、这条 `bye` 送到了，桌面就留不住；断得更久没有影响。
 - **回来时**：桌面还是主显示器、尺寸和请求的一样就直接用；尺寸不同就原地改；改不了或者已经不是主显示器，就拆掉重建。这次请求没有 `desktop` 时先拆掉。画面从头发一遍（新的会话、新的密钥），这一点和以前一样。
 - **没回来**：2 分钟后拆掉，真实显示器恢复原样。等待期间显示器不休眠。被控端菜单里可以提前恢复（“不等了，恢复这台 Mac 的屏幕”）。
 - **扩展桌面**的其他显示器不留，回来时重建，上面的窗口会挪到主桌面。
-- **装成服务时**：守护进程在 `end_session` 里带 `keep_desktop: true`，桌面留在那个 agent 里；下一次会话要在另一个 agent 上开始（比如这期间退出了登录）时，先发 `release_desktop`，等它拆完再开始。
+- **装成服务时**：守护进程在 `end_session` 里带 `keep_desktop: true`，桌面留在那个 agent 里；下一次会话要在另一个 agent 上开始（比如这期间退出了登录）时，先发 `release_desktop`，等它拆完再开始。agent 30 秒还没开始好的会话，守护进程也这样收回：客户端马上会再来。
 - **客户端**自动重连的时间也是 2 分钟（`kReconnectFor`，以前 1 分钟）。
 
 实现：`session/src/kept_desktop.cpp`（`KeptDesktop`）、`MediaHost::StartSession` / `EndSession`、`core/src/server_session.cpp`。测试：`session/tests/test_kept_desktop.cpp`、`core/tests/test_control.cpp`、`test_server_session.cpp`、`session/tests/test_media_e2e.cpp` 和 `test_daemon_e2e.cpp`（`ADroppedClientFindsItsDesktopAgain` 等）。
@@ -183,7 +186,7 @@ rdmachine 的客户端和服务端之间有两条连接：
 - **服务端怎么取整**（`PlanDesktop`）：`scale` 归到 1 或 2（macOS 只有这两种；≥ 1.5 算 2），像素尽量原样保留（一个像素对一个像素比“一个点多大”重要）；宽高取偶数（点数是整数，视频编码也要偶数）；每边至少 320 点，最大 7680 × 4320 像素。尺寸或 `scale` 不是正数的请求当作没有请求。
 - **建屏**（macOS，`CGVirtualDisplay`）：一块名为“RDMachine Desktop”的虚拟显示器，只有一个模式，就是请求的点数和像素数；它成为主显示器（rdaccel 的 0 号屏），真实显示器全部镜像它，所以所有窗口都在这块屏上，被控端屏幕上看到的是同一个桌面。没有显示器的 Mac 上它就是唯一的屏。
 - **会话开始时**：`session_request.desktop`。建好后 `session_ready.desktop` 回实际规格，画面流的尺寸就是它的像素数。
-- **窗口变化时**：客户端发 rdaccel 应用消息，类型 `0x10003`（`RDA_MSG_USER_FIRST + 3`，`kDesktopRequestMessageType`），客户端到服务端，内容是 JSON `{"width":2048,"height":1536,"scale":2}`。服务端停采集、原地改虚拟屏的模式（显示器不变）、重新开始采集，客户端收到新尺寸的画面流（rdaccel 的 `on_stream_info`）；没有单独的应答。连续几条只处理最新的一条；取整后和现在一样的不处理；会话开始时没建桌面的，这条消息忽略。Mac 客户端在拖动结束、进出全屏、窗口换到缩放不同的屏幕之后 0.25 秒发送，拖动过程中不发。
+- **窗口变化时**：客户端发 rdaccel 应用消息，类型 `0x10003`（`RDA_MSG_USER_FIRST + 3`，`kDesktopRequestMessageType`），客户端到服务端，内容是 JSON `{"width":2048,"height":1536,"scale":2}`。服务端停采集、原地改虚拟屏的模式（显示器不变）、重新开始采集，客户端收到新尺寸的画面流（rdaccel 的 `on_stream_info`）；没有单独的应答。采集没能重新开始时（系统一时没列出这块显示器），和被系统停掉时一样每 2 秒再试，直到成功（`CaptureKeeper`；7.6.0 以前只记一行日志，画面就停在那里）；几块显示器各试各的，不碰正常的那些。连续几条只处理最新的一条；取整后和现在一样的不处理；会话开始时没建桌面的，这条消息忽略。Mac 客户端在拖动结束、进出全屏、窗口换到缩放不同的屏幕之后 0.25 秒发送，拖动过程中不发。
 - **结束时**：会话结束（包括服务端进程退出或崩溃：虚拟屏随进程消失）后，真实显示器取消镜像，回到原来的位置和分辨率。断线的会话除外：桌面先留 2 分钟（见“断线后接着用”）。
 - **建不了时**：系统没有 `CGVirtualDisplay`、创建失败：服务端照常开始会话，共享 `display_index` 指的那块真实显示器，`session_ready` 里没有 `desktop`，客户端按比例缩放显示（窗口保持服务端屏幕的宽高比）。不回错误。
 - **键鼠**：坐标仍然是画面流里的像素。rdaccel 的注入器每次换算时读显示器当前的模式，桌面改过大小之后不用重建。
@@ -263,6 +266,8 @@ agent 负责画面：rdaccel 的采集、编码、注入和虚拟屏，画面的
 | 守护进程 → agent | `release_desktop` | `id`；agent 拆掉留着的桌面后回 `desktop_released` |
 | agent → 守护进程 | `disconnect` / `settings` | 菜单里的“断开当前连接”；端口改了（守护进程换端口重新监听）。只接受当前控制台用户的 agent |
 
+**agent 卡死**（7.6.0）：agent 用一个线程按顺序处理收到的消息，卡在哪一条上（2026-12-31 出现过：结束会话时关套接字死锁），后面的就都没有回答了，以前这台 Mac 从此连不上，直到有人在它上面重启服务。现在守护进程记着每个 agent 还欠哪些回答，从它着手处理那一条起，超过那一条的时限（`start_session` 30 秒，`end_session`、`release_desktop` 5 秒，过了就没有人再等）又过了 15 秒，就认定它卡死了：在日志里写下它卡在什么上，断开它，给套接字那一头的进程（系统说的 pid，不是 agent 自己报的）发 SIGKILL，launchd 会把它重新拉起来。只是慢的 agent 不会被杀：结束一次会话平时要 2 到 4 秒，建桌面最多 30 秒；前面还有没做完的事不算在后一条的时间里，Mac 睡眠的时间也不算。这期间连进来的客户端不会被拒绝，新的 agent 一连上来就把会话交给它（总共还是最多 30 秒）。实现：`Daemon::EndIfHung`、`AgentForStart`；测试：`session/tests/test_daemon.cpp`（假的 agent）。
+
 **登录规则**：有人登录时只接受那个用户的密码（`not_console_user`）；在登录窗口时接受这台 Mac 上任何账号的密码。守护进程找不到该接手的 agent 时（登录窗口或用户会话的 agent 还没起来）`session_request` 回 `error`（`unavailable`）。
 
 **替用户填写密码**：用账号密码登录后的第一个会话，如果在登录窗口或者用户会话正锁着屏，agent 等画面连上后轻按 Shift 唤醒显示器，1.5 秒后把密码填进去并回车（登录窗口设成“姓名和密码”时先填账号和 Tab）。ASCII 按美式键盘的物理键发，其他字符按字符发。密码只在守护进程和 agent 的内存里留到这次会话开始，填完清零，不写盘、不进日志；配对码登录不填。会话迁移到登录窗口（用户退出登录）时不填，免得刚退出又被登录回去。
@@ -274,7 +279,7 @@ agent 负责画面：rdaccel 的采集、编码、注入和虚拟屏，画面的
 1. 守护进程每 250 毫秒看一次控制台（`/dev/console` 的主人）和正在服务的 agent。主人变了，或者那个 agent 没了（崩溃后 launchd 重启它）：
    - 新主人是登录窗口，或者就是这次登录的账号：发 `session_moving`，下一轮结束旧 agent 的画面（等它放开端口），然后每秒尝试在新 agent 上开始，最多 60 秒；成功就发新的 `session_ready`，失败发 `error`。
    - 新主人是别人：发 `bye`（`console_changed`），结束会话。
-2. 客户端收到 `session_moving` 后不把画面断开当成失败，等新的 `session_ready`（最多 75 秒），建新的 viewer 换上，再把窗口大小（请求桌面）、键盘语言、文字模式重新告诉服务端。新的 UDP 不通时在同一条连接上改要 TCP。
+2. 客户端收到 `session_moving` 后不把画面断开当成失败，等新的 `session_ready`（最多 75 秒），再建新的画面连接，把窗口大小（请求桌面）、键盘语言、文字模式重新告诉服务端。属于一条画面连接的东西（viewer、播放器、剪贴板同步、扩展桌面的其余画面、告诉过服务端的暂停）都在一个对象里（`RemoteSession::Picture`），第一条和迁移后的用同一段代码建；旧的在收到 `session_moving` 时就整个拆掉，新的 agent 不知道跟旧的说过什么，从头说起（7.6.0；以前剪贴板同步是整个会话共用一个，只对第一个 agent 说过 hello，迁移后新的 agent 就把客户端当成 2.2.0 以前的：图片、富文本和文件都粘贴不了，纯文本一复制就发过来）。应用先得到迁移的通知（`on_moved`），新服务端的消息在它后面按顺序交给应用；会话刚开始时也一样，应用说它拿到了会话（`DeliverMessages`）之前，消息都留着。
 3. 画面断开和原因（`bye`、`session_moving`）可能前后脚到：客户端在画面断开后等 1.5 秒，没有收到原因才算 `media_lost`。
 
 例子：从登录窗口连进来、输密码登录，服务端填好密码，用户会话起来后画面自动换成桌面；在远程退出登录，画面回到登录窗口（不会自动再登录）。
@@ -302,7 +307,7 @@ agent 负责画面：rdaccel 的采集、编码、注入和虚拟屏，画面的
 
 ### 规则（两端相同）
 
-- **复制时只宣布**：各自轮询本机剪贴板（macOS 的 `NSPasteboard.changeCount`，每 250 毫秒一次），变了就发 announce。连接之前就在剪贴板里的内容不宣布，只宣布连接之后复制的。
+- **复制时只宣布**：各自轮询本机剪贴板（macOS 的 `NSPasteboard.changeCount`，每 250 毫秒一次），变了就发 announce。连接之前就在剪贴板里的内容不宣布，只宣布连接之后复制的。会话迁移到另一个 agent 时，这边复制过、还没有哪个对端听说过的也宣布给它（7.6.0）：在登录窗口时复制的（登录窗口不共享剪贴板），和正在迁移时复制的。
 - **粘贴时才取**：收到 announce 的一方在本机剪贴板上放一个“承诺”（macOS：`NSPasteboardItem` 的延迟提供数据，有这些格式但没有数据）。有应用粘贴时，系统向我们要数据，我们发 request，等对方的 offer 和数据到齐后交给系统。等待期间主线程的事件循环照常转（远程窗口照常刷新），没有进展 30 秒就放弃。同一份取过的内容再粘贴时不再取。只读取 TIFF 的应用从 PNG 转。
 - **只收要的**：只接受回答自己 request 的 offer，不请自来的一律 cancel（`refused`）。粘贴纯文本不会把同时复制的图片也传过来。
 - **不回传**：承诺被填上数据不算新的复制（changeCount 不变）；自己的承诺从不读、不宣布，所以两端不会来回弹。
@@ -392,10 +397,11 @@ data 走 rdaccel 1.10 的批量通道（`rda_*_send_bulk_message`）：排在画
 
 ## 实现
 
-- 服务端：`ServerSession`（`core/include/rdmachine/server_session.h`）是不做 I/O 的状态机，按上面的规则处理每条消息；平台相关的部分（PAM 校验密码、启动 rdaccel Host）由 `ServerDelegate` 提供。`ControlServer` 在 TLS 上为每个连接开一个线程驱动它，负责 15 秒无流量发 `ping`、45 秒收不到消息发 `bye`（`idle_timeout`）后关闭。
+- 服务端：`ServerSession`（`core/include/rdmachine/server_session.h`）是不做 I/O 的状态机，按上面的规则处理每条消息；平台相关的部分（PAM 校验密码、启动 rdaccel Host）由 `ServerDelegate` 提供。`ControlServer` 在 TLS 上为每个连接开一个线程驱动它，负责 5 秒没收到消息发 `ping`、15 秒收不到消息发 `bye`（`idle_timeout`）后关闭。
 - 限流、一次性令牌：`core/include/rdmachine/auth_guards.h`。
 - 客户端：`ConnectAndStartSession`（`core/include/rdmachine/control_client.h`）走完 TLS、指纹确认、`hello`、`auth`、`session_request`，成功后把控制连接留给调用方在会话期间使用。除了上表的错误码，客户端还会报 `connect_failed`、`untrusted_server`、`timeout`、`connection_closed`、`bad_message`。
-- 测试：`core/tests/test_server_session.cpp`（状态机）和 `core/tests/test_control.cpp`（本机回环端到端，包括指纹拒绝、限流、忙、坏帧、空闲超时）；剪贴板见上面的“剪贴板”一节。
+- 客户端的会话：`RemoteSession`（`session/include/rdmachine/session/remote_session.h`），管控制连接、画面连接、迁移和怎么结束。
+- 测试：`core/tests/test_server_session.cpp`（状态机）和 `core/tests/test_control.cpp`（本机回环端到端，包括指纹拒绝、限流、忙、坏帧、空闲超时、等几个来回）；`session/tests/test_remote_session.cpp`（客户端的会话对一个没有屏幕的服务端：消息的先后、迁移、暂停、等多久、怎么结束）和 `test_daemon.cpp`（守护进程对假的 agent）；剪贴板见上面的“剪贴板”一节。
 
 ## 错误码
 

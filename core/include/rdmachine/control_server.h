@@ -73,7 +73,7 @@ class ControlServer {
     std::shared_ptr<std::atomic<bool>> disconnected;  // CloseConnections
   };
   // Asks every other open connection to give up its session and waits
-  // (up to 5 seconds) until they have closed.
+  // (up to 10 seconds) until they have closed.
   bool TakeOver(TlsConnection* self);
   std::mutex conns_mu_;
   std::condition_variable conns_cv_;

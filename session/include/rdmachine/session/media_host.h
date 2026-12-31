@@ -19,6 +19,7 @@
 #include "rdmachine/ime_wire.h"
 #include "rdmachine/input_source_sync.h"
 #include "rdmachine/server_session.h"
+#include "rdmachine/session/capture_keeper.h"
 #include "rdmachine/session/ime_bridge.h"
 #include "rdmachine/session/client_input_icon.h"
 #include "rdmachine/session/ime_key_judge.h"
@@ -69,6 +70,9 @@ struct MediaHostOptions {
   bool type_login = true;
   // Where the lock screen stands. Empty = QueryLoginScreen().
   std::function<LoginScreenState()> login_screen;
+  // Starts a host's screen capture. Empty = rda_host_start_capture (a test
+  // lets some fail).
+  std::function<rda_status(rda_host*)> start_capture;
   int32_t fps = 0;           // 0 = rdaccel's default
   int64_t bitrate_bps = 0;   // 0 = rdaccel's default
   // Sound (docs/audio.md): sent to a client that asks for it (not from the
@@ -217,12 +221,9 @@ class MediaHost : public ServerDelegate {
   // and start around it, which no rdaccel callback may do.
   void DesktopLoop();
   void StopDesktopLoop();
-  // macOS may stop the screen capture stream by itself (the screen locked or
-  // the display went to sleep after a long idle). The picture then stays on
-  // the last frame while input still arrives, until capture starts again:
-  // this thread restarts it, every 2 seconds until it works (OnError asks).
-  void CaptureLoop();
-  void StopCaptureLoop();
+  rda_status StartCapture(rda_host* h);
+  // For captures_: 0 is the main display's capture, 1.. the extra ones'.
+  bool RestartCapture(size_t i, int failures);
   // Types the login of a password session into the login window or the lock
   // screen, once the viewer is connected (its own thread; see type_login).
   void TypeLogin(std::string username, std::string password, bool type_name, bool at_login_window);
@@ -295,12 +296,8 @@ class MediaHost : public ServerDelegate {
   std::unique_ptr<VirtualDesktop> desktop_;  // guarded by mu_; outlives host_
   std::unique_ptr<DisplayAwake> awake_;      // guarded by mu_; while a session runs
   std::vector<std::unique_ptr<Extra>> extras_;  // guarded by mu_
+  CaptureKeeper captures_;                    // runs while a session does
   std::thread desktop_thread_;                // runs while desktop_ exists
-  std::thread capture_thread_;                // runs while a session does
-  std::mutex capture_mu_;
-  std::condition_variable capture_cv_;
-  bool capture_restart_ = false;
-  bool capture_stop_ = false;
   std::mutex desktop_mu_;
   std::condition_variable desktop_cv_;
   std::optional<DesktopSpec> desktop_wanted_;  // the latest request not yet acted on

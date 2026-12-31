@@ -12,6 +12,9 @@ namespace rdm {
 
 namespace {
 constexpr int kAcceptPollMs = 200;
+// How long a newer client waits for the older one's session to end. An agent
+// that hangs there is waited for 5 seconds (DaemonOptions::end_timeout_ms).
+constexpr auto kTakeOverLimit = std::chrono::seconds(10);
 }
 
 ControlServer::ControlServer(ServerDelegate& delegate, TlsIdentity identity, ControlServerOptions options)
@@ -95,7 +98,7 @@ bool ControlServer::TakeOver(TlsConnection* self) {
     others.push_back(o.conn);
   }
   if (others.empty()) return false;
-  return conns_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+  return conns_cv_.wait_for(lock, kTakeOverLimit, [&] {
     for (const Open& o : conns_) {
       if (std::find(others.begin(), others.end(), o.conn) != others.end()) return false;
     }

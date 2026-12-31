@@ -282,8 +282,14 @@ void ClipboardSync::PostLocalFetch(uint64_t announce, const std::string& mime) {
 }
 
 void ClipboardSync::Begin() {
-  seen_count_ = clipboard_->ChangeCount();
-  send_pending_ = options_.send_on_start && CanSend(options_.mode);
+  if (options_.go_on_from) {
+    // A copy made since then shows as a change at the first look.
+    seen_count_ = options_.go_on_from->change_count;
+    untold_ = options_.go_on_from->untold;
+  } else {
+    seen_count_ = clipboard_->ChangeCount();
+  }
+  send_pending_ = untold_ && CanSend(options_.mode);
 }
 
 void ClipboardSync::PollOnce() { Step(/*check_clipboard=*/true); }
@@ -331,6 +337,7 @@ uint64_t ClipboardSync::Step(bool check_clipboard) {
     const int64_t count = clipboard_->ChangeCount();
     if (count != seen_count_) {
       seen_count_ = count;
+      untold_ = true;
       if (CanSend(options_.mode)) send_pending_ = true;
       // Copied here: the peer's copy is no longer what a paste here gets.
       DropPromise();
@@ -425,7 +432,7 @@ void ClipboardSync::WriteToClipboard(const ClipboardContent& content) {
     // Changes before ours are overwritten; changes after it show up as a
     // different count.
     seen_count_ = *written;
-    send_pending_ = false;
+    untold_ = send_pending_ = false;
   } else {
     Log("could not write the peer's copy to the clipboard");
   }
@@ -451,6 +458,7 @@ bool ClipboardSync::Announce(const ClipboardContent& content) {
       last_synced_.reset();
       return false;
     }
+    untold_ = false;
     return true;
   }
 
@@ -484,6 +492,7 @@ bool ClipboardSync::Announce(const ClipboardContent& content) {
   announced_id_ = a.id;
   announced_ = std::move(offered);
   last_synced_ = content;
+  untold_ = false;
   return true;
 }
 
@@ -614,7 +623,7 @@ void ClipboardSync::HandleAnnounce(const std::string& payload) {
     auto promise = std::make_shared<ClipboardPromise>(hub_, a->id, formats, file_paths);
     if (std::optional<int64_t> written = clipboard_->WritePromise(promise)) {
       seen_count_ = *written;
-      send_pending_ = false;
+      untold_ = send_pending_ = false;
       last_synced_.reset();
       return;
     }

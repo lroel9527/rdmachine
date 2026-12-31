@@ -4,9 +4,16 @@
 
 namespace rdm {
 
-bool MessageChannel::Send(const Message& m) {
-  auto frame = EncodeFrame(SerializeMessage(m));
-  return frame && conn_.WriteAll(frame->data(), frame->size());
+bool MessageChannel::Send(const Message& m) { return SendTogether({m}); }
+
+bool MessageChannel::SendTogether(std::initializer_list<Message> messages) {
+  std::vector<uint8_t> bytes;
+  for (const Message& m : messages) {
+    auto frame = EncodeFrame(SerializeMessage(m));
+    if (!frame) return false;
+    bytes.insert(bytes.end(), frame->begin(), frame->end());
+  }
+  return conn_.WriteAll(bytes.data(), bytes.size());
 }
 
 MessageChannel::Received MessageChannel::Receive(int timeout_ms) {

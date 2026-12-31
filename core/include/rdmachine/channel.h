@@ -1,5 +1,6 @@
 #pragma once
 // Framed control messages over a TLS connection.
+#include <initializer_list>
 #include <string>
 
 #include "rdmachine/frame.h"
@@ -13,6 +14,8 @@ class MessageChannel {
   explicit MessageChannel(TlsConnection& conn) : conn_(conn) {}
 
   bool Send(const Message& m);
+  // The same for several at once, which then travel together.
+  bool SendTogether(std::initializer_list<Message> messages);
 
   struct Received {
     enum Status { kMessage, kTimeout, kClosed, kProtocolError } status = kClosed;

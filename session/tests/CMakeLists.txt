@@ -2,7 +2,10 @@ add_executable(rdm_session_tests
   test_storage.cpp
   test_live_stats.cpp
   test_kept_desktop.cpp
+  test_capture_keeper.cpp
+  test_remote_session.cpp
   test_media_e2e.cpp
+  test_daemon.cpp
   test_daemon_e2e.cpp
   test_ime_bridge.cpp test_ime_state_tracker.cpp test_ime_key_judge.cpp test_input_icon_cache.cpp)
 # The real NSPasteboard; needs a logged-in session (a pasteboard server).

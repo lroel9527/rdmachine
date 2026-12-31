@@ -122,7 +122,9 @@ bool TurnOffInputSourceIndicator() {
 }  // namespace
 
 MediaHost::MediaHost(MediaHostOptions options)
-    : options_(std::move(options)), kept_([this](const std::string& line) { Log(line); }) {
+    : options_(std::move(options)),
+      kept_([this](const std::string& line) { Log(line); }),
+      captures_([this](size_t i, int failures) { return RestartCapture(i, failures); }) {
   if (options_.input_icon_badge) ime_icons_ = std::make_unique<InputIconCache>(InputIconCacheDir());
   if (options_.ime) {
     ImeBridge::Events ev;
@@ -869,62 +871,35 @@ void MediaHost::OnError(void* user, rda_status status, const char* message) {
   auto* self = static_cast<MediaHost*>(user);
   const std::string what = message ? message : "";
   self->Log(std::string("rdaccel host: ") + rda_status_str(status) + ": " + what);
-  // Capture stopped by the system (lock, display sleep): start it again, on
-  // the capture thread (no rdaccel call from inside its own callback).
-  if (what.rfind("capture stopped", 0) == 0) {
-    {
-      std::lock_guard c(self->capture_mu_);
-      self->capture_restart_ = true;
-    }
-    self->capture_cv_.notify_all();
-  }
+  // Capture stopped by the system (lock, display sleep): start it again (not
+  // here: no rdaccel call from inside its own callback).
+  if (what.rfind("capture stopped", 0) == 0) self->captures_.Down(0);
 }
 
-void MediaHost::StopCaptureLoop() {
-  {
-    std::lock_guard c(capture_mu_);
-    capture_stop_ = true;
-  }
-  capture_cv_.notify_all();
-  if (capture_thread_.joinable()) capture_thread_.join();
+rda_status MediaHost::StartCapture(rda_host* h) {
+  return options_.start_capture ? options_.start_capture(h) : rda_host_start_capture(h);
 }
 
-void MediaHost::CaptureLoop() {
-  int failures = 0;  // in a row: logged at the first and then every minute
-  std::unique_lock c(capture_mu_);
-  for (;;) {
-    capture_cv_.wait(c, [this] { return capture_stop_ || capture_restart_; });
-    if (capture_stop_) break;
-    capture_restart_ = false;  // a stop reported from here on asks again
-    c.unlock();
-    bool ok = true;
-    {
-      std::lock_guard lock(mu_);  // host_ stays alive while it is held
-      if (host_) {
-        for (auto& x : extras_) {
-          if (!x->host) continue;
-          rda_host_stop_capture(x->host);
-          rda_host_start_capture(x->host);
-        }
-        rda_host_stop_capture(host_);
-        ok = rda_host_start_capture(host_) == RDA_OK;
-        if (ok) {
-          Log(failures ? "screen capture started again after " + std::to_string(failures) + " tries"
-                       : std::string("screen capture started again"));
-        } else if (failures % 30 == 0) {
-          Log(std::string("screen capture could not start again yet (trying every 2 s): ") +
-              rda_last_error());
-        }
-      }
-    }
-    failures = ok ? 0 : failures + 1;
-    c.lock();
-    if (!ok) {
-      // The display may still be asleep: try again in a while.
-      capture_cv_.wait_for(c, std::chrono::seconds(2), [this] { return capture_stop_; });
-      capture_restart_ = true;
-    }
+bool MediaHost::RestartCapture(size_t i, int failures) {
+  std::lock_guard lock(mu_);  // the hosts stay alive while it is held
+  rda_host* h = i == 0 ? host_ : nullptr;
+  std::string name;
+  for (auto& x : extras_) {
+    if (x->index + 1 != i) continue;
+    h = x->host;
+    name = "extra display " + std::to_string(x->index + 2) + ": ";
   }
+  if (!h) return true;  // the session has ended
+  rda_host_stop_capture(h);
+  if (StartCapture(h) == RDA_OK) {
+    Log(name + "screen capture started again" + (failures ? " after " + std::to_string(failures) + " tries" : ""));
+    return true;
+  }
+  // The display may still be asleep. Logged at the first and then every minute.
+  if (failures % 30 == 0) {
+    Log(name + "screen capture could not start again yet (trying every 2 s): " + rda_last_error());
+  }
+  return false;
 }
 
 std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& request, const SessionSecrets& secrets,
@@ -1126,10 +1101,11 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
     std::lock_guard in(inject_mu_);  // TypeText may run on the input method's thread
     injector_ = injector;
   }
+  captures_.Clear();  // no earlier host is left that could say its capture stopped
   rda_host* host = nullptr;
   rda_status hs = rda_host_create(transport, &cfg, &host);  // takes the transport
   if (hs == RDA_OK) {
-    hs = rda_host_start_capture(host);
+    hs = StartCapture(host);
     if (hs != RDA_OK) {
       Log(std::string("capture failed: ") + rda_last_error());
       rda_host_destroy(host);
@@ -1234,12 +1210,7 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
     }
     desktop_thread_ = std::thread(&MediaHost::DesktopLoop, this);
   }
-  {
-    std::lock_guard c(capture_mu_);
-    capture_stop_ = false;
-    capture_restart_ = false;
-  }
-  capture_thread_ = std::thread(&MediaHost::CaptureLoop, this);
+  captures_.Start();
   {
     std::lock_guard in(inject_mu_);
     input_events_ = input_failed_ = input_logged_ = 0;
@@ -1413,8 +1384,11 @@ void MediaHost::DesktopLoop() {
         Log(ok ? "desktop resized: " + FormatDesktopSpec(now)
                : "desktop could not be resized to " + FormatDesktopSpec(*planned) + ": " + why + "; it stays " +
                      FormatDesktopSpec(now));
-        if (rda_host_start_capture(host_) != RDA_OK) {
-          Log(std::string("capture failed after the desktop changed: ") + rda_last_error());
+        if (StartCapture(host_) == RDA_OK) {
+          captures_.Up(0);
+        } else {
+          Log(std::string("capture failed after the desktop changed, trying again: ") + rda_last_error());
+          captures_.Down(0);
         }
       }
     }
@@ -1537,13 +1511,7 @@ void MediaHost::OnExtraError(void* user, rda_status status, const char* message)
   auto* x = static_cast<Extra*>(user);
   const std::string what = message ? message : "";
   x->self->Log("extra display " + std::to_string(x->index + 2) + ": " + rda_status_str(status) + ": " + what);
-  if (what.rfind("capture stopped", 0) == 0) {
-    {
-      std::lock_guard c(x->self->capture_mu_);
-      x->self->capture_restart_ = true;
-    }
-    x->self->capture_cv_.notify_all();
-  }
+  if (what.rfind("capture stopped", 0) == 0) x->self->captures_.Down(x->index + 1);
 }
 
 void MediaHost::BuildExtraDesktops(const SessionRequest& request) {
@@ -1645,7 +1613,7 @@ void MediaHost::StartExtraHosts(const SessionRequest& request, const SessionSecr
     if (rda_host_create(transport, &cfg, &x->host) != RDA_OK) {  // takes the transport
       Log(name + ": rdaccel host failed: " + rda_last_error());
       x->host = nullptr;
-    } else if (rda_host_start_capture(x->host) != RDA_OK) {
+    } else if (StartCapture(x->host) != RDA_OK) {
       Log(name + ": capture failed: " + rda_last_error());
       rda_host_destroy(x->host);
       x->host = nullptr;
@@ -1683,7 +1651,7 @@ void MediaHost::EndSession(SessionEnd how) {
   LogInput();
   StopStats();
   StopDesktopLoop();
-  StopCaptureLoop();
+  captures_.Stop();
   EndImeMode("the session ends", /*restore=*/false);
   rda_host* host;
   rda_injector* injector;

@@ -391,9 +391,6 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   // The client's input method (docs/ime.md), kept in the main window's
   // controller for all of the session's windows. Main thread.
   std::optional<rdm::ImeState> _imeState;  // the server's last word; none = it does not offer it
-  // A state that came before attachSession (the picture connects before the
-  // window has the session): taken over once it does.
-  std::optional<rdm::ImeState> _imeEarly;
   BOOL _imeMode;                // the server is on RDMachine Input for us
   BOOL _imeModeSaid;            // this session's server heard which mode this Mac is in
   BOOL _imeOffered;             // the remote view offered macOS a text input context, as last told
@@ -926,12 +923,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
                                              name:kUseLocalInputMethodChanged
                                            object:nil];
   [self imeReset];  // a new session: the server says again whether it offers it
-  if (_imeEarly) {
-    // It said so before this window had the session.
-    const rdm::ImeState early = *_imeEarly;
-    _imeEarly.reset();
-    [self imeStateReport:early];
-  }
+  _session->DeliverMessages();  // (as it may have done by now: those waited)
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(sendPictureMode)
                                              name:kTextModeChanged
@@ -987,6 +979,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
 // connection, which has to hear again what this window wants.
 - (void)sessionMoved:(const rdm::SessionReady&)ready {
   if (!_session) return;
+  _viewer = _session->viewer();  // (none if this window got the session while it moved)
   [self hideStatus];
   [self releaseHeld];  // the new session never saw those keys go down
   [self imeReset];     // nor the composition; its server says again what it offers
@@ -1646,11 +1639,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   const rdm::ImeState copy = s;
   dispatch_async(dispatch_get_main_queue(), ^{
     RemoteWindowController* me = weakSelf;
-    if (!me) return;
-    if (!me->_session) {
-      me->_imeEarly = copy;
-      return;
-    }
+    if (!me || !me->_session) return;
     std::optional<rdm::ImeRect> before = me->_imeState ? me->_imeState->caret : std::nullopt;
     if (me->_imeAhead) {
       // The server's answer to the commits: a caret that already reflects
@@ -1781,8 +1770,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   if (r.audio == "starting" || r.audio.empty()) return @"Audio: starting";
   rda_viewer_stats vs{};
   vs.struct_size = sizeof(vs);
-  rda_viewer* v = _session->viewer();
-  if (!v || rda_viewer_get_stats(v, &vs) != RDA_OK) vs = rda_viewer_stats{};
+  if (_session->ViewerStats(&vs) != RDA_OK) vs = rda_viewer_stats{};
   // Concealed frames against frames played (about one per packet).
   const double lost = vs.audio_packets ? 100.0 * static_cast<double>(vs.audio_lost) /
                                              static_cast<double>(vs.audio_packets + vs.audio_lost)

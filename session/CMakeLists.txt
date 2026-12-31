@@ -9,6 +9,7 @@ add_library(rdm_session STATIC
   src/system_auth.cpp
   src/media_host.cpp
   src/kept_desktop.cpp
+  src/capture_keeper.cpp
   src/viewer.cpp
   src/remote_session.cpp
   src/daemon.cpp

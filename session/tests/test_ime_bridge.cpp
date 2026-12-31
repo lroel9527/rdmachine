@@ -28,6 +28,8 @@ bool WaitUntil(const std::function<bool()>& done, int ms = 3000) {
   return done();
 }
 
+// The bridge's thread runs events until the fixture is gone: what they write
+// to is declared before it.
 struct Fixture {
   std::string dir, path;
   std::unique_ptr<ImeBridge> bridge;
@@ -132,9 +134,9 @@ TEST(ImeBridge, OnlyTheAnswerToThisVeryCommitCounts) {
 }
 
 TEST(ImeBridge, ACommitNobodyAnswersIsLeftToTheInputMethod) {
-  Fixture f;
   std::mutex mu;
   std::vector<std::string> typed;
+  Fixture f;
   ImeBridge::Events ev;
   ev.on_late_refusal = [&](const std::string& text) {
     std::lock_guard lock(mu);
@@ -162,12 +164,12 @@ TEST(ImeBridge, ACommitNobodyAnswersIsLeftToTheInputMethod) {
 }
 
 TEST(ImeBridge, ReportsComeThroughAndAGoneInputMethodIsNoticed) {
-  Fixture f;
   std::mutex mu;
   std::vector<ImeBridge::Report> reports;
   std::vector<std::string> clients;
   std::atomic<int> ended{0}, connections{0}, disconnections{0};
   std::atomic<uint64_t> ended_id{0};
+  Fixture f;
   ImeBridge::Events ev;
   ev.on_connection = [&](bool c) { ++(c ? connections : disconnections); };
   ev.on_client = [&](bool active, const std::string& app, uint64_t ctl) {
@@ -249,9 +251,9 @@ TEST(ImeBridge, AsksForAReportOnlyWhenAFieldHasTheFocus) {
 TEST(ImeBridge, AReportOfTheFocusedFieldSaysAFieldHasTheFocus) {
   // A session that starts after the field got the focus never sees the
   // "client" message: each report says it again (6.3.6).
-  Fixture f;
   std::mutex mu;
   std::vector<ImeBridge::Report> reports;
+  Fixture f;
   ImeBridge::Events ev;
   ev.on_report = [&](const ImeBridge::Report& r) {
     std::lock_guard lock(mu);
@@ -283,9 +285,9 @@ TEST(ImeBridge, AReportOfTheFocusedFieldSaysAFieldHasTheFocus) {
 }
 
 TEST(ImeBridge, AReportSaysWhichClientMessageItReflects) {
-  Fixture f;
   std::mutex mu;
   std::vector<ImeBridge::Report> reports;
+  Fixture f;
   ImeBridge::Events ev;
   ev.on_report = [&](const ImeBridge::Report& r) {
     std::lock_guard lock(mu);

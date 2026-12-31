@@ -108,7 +108,7 @@ std::unique_ptr<Source> CreateTestSource();    // 见 12.1，算出来的信号�
 7. 声音线程：tap 的采样率不是 48000 时用 `AudioConverter`（`kAudioConverterSampleRateConverterQuality = kAudioConverterQuality_High`）转；多于 2 声道取前两个，单声道复制成两个；交给 `PcmFn`。时间戳：`mHostTime × numer / denom / 1000`，再加上“此刻 `steady_clock` − 此刻 `mach_absolute_time`”的差，得到 `capture::MonotonicMicros()` 的钟。libc++ 的 `steady_clock` 读的是 `CLOCK_MONOTONIC_RAW`，没睡过眠的 Mac 上它和 `mach_absolute_time` 读数一样，睡过眠的 Mac 上可能差出睡眠的时长，所以要加这个差。实测回调里 `steady_clock` 此刻减输入缓冲的 `mHostTime` 约 10.7 ms，正好一个缓冲（`mHostTime` 是缓冲第一个样本的时刻）。
 8. 输入有空当时样本时间线照样按经过的时间往前推，空当当成静音（见 5.2）：超过四分之一帧且比上一块长的空当按静音补上，不算故障。没人出声时 tap 照常每 10.67 ms 回调（全零，实测）；这条防的是调度卡顿。
 
-什么时候拆了重建（300 ms 内的多次合并成一次；失败后每 2 秒再试，状态 `kStarting`，和截屏的 `CaptureLoop` 一个思路）：
+什么时候拆了重建（300 ms 内的多次合并成一次；失败后每 2 秒再试，状态 `kStarting`，和截屏的 `CaptureKeeper` 一个思路）：
 
 - `kAudioHardwarePropertyDefaultOutputDevice` 变了（插拔耳机、显示器的声音设备出现或消失）；
 - `kAudioTapPropertyFormat` 变了；
@@ -477,7 +477,7 @@ RDA_API int rda_audio_player_output_muted(const rda_audio_player* p);
 | viewer 连上 | rdaccel 看到对方有 `kCapAudio` 才建 tap（6.3） |
 | 会话结束、被接管、`bye` | `EndSession` 里先 `rda_host_stop_audio` 再销毁 host；tap 拆掉，本机声音恢复 |
 | 退出登录 → 登录窗口 | 用户 agent 的会话结束（tap 拆掉），登录窗口 agent 的会话没有声音，新的 `session_ready.audio = false`（`login_window`） |
-| 登录窗口 → 登录进桌面 | 迁移到用户 agent，新的 `session_ready.audio = true`；客户端 `on_moved` 里换 viewer 时重建播放器，把 `paused` 状态重新发一次 |
+| 登录窗口 → 登录进桌面 | 迁移到用户 agent，新的 `session_ready.audio = true`；客户端新建的画面连接带着自己的播放器，`paused` 状态重新发一次 |
 | 换了别的用户（快速用户切换） | 会话以 `console_changed` 结束，照旧 |
 | 锁屏 | 用户 agent 照常采集、照常传 |
 | 被控端睡眠 | 连接断，会话结束；醒来后客户端重连是新会话 |

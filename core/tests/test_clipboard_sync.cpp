@@ -30,8 +30,8 @@ ClipboardSync::Options Fast(ClipboardSync::Options o = {}) {
 
 // One side of a session driven by hand: its clipboard, what it sent.
 struct Side {
-  explicit Side(ClipboardSync::Options o = Fast())
-      : sync(clipboard, [this](uint32_t type, std::string_view p) { return Send(type, p); }, o) {}
+  explicit Side(ClipboardSync::Options o = Fast(), std::shared_ptr<FakeClipboard> on = std::make_shared<FakeClipboard>())
+      : clipboard(std::move(on)), sync(clipboard, [this](uint32_t type, std::string_view p) { return Send(type, p); }, o) {}
 
   bool Send(uint32_t type, std::string_view p) {
     if (!connected) return false;
@@ -63,7 +63,7 @@ struct Side {
     return n;
   }
 
-  std::shared_ptr<FakeClipboard> clipboard = std::make_shared<FakeClipboard>();
+  std::shared_ptr<FakeClipboard> clipboard;
   bool connected = true;
   std::vector<Msg> sent;  // not yet delivered
   std::vector<Msg> log;   // all
@@ -207,6 +207,87 @@ TEST(ClipboardSync, NothingCopiedBeforeConnectingIsAnnounced) {
   b.sync.Begin();
   Exchange(a, b);
   EXPECT_TRUE(a.Logged(kClipboardAnnounceMessageType).empty());
+  EXPECT_FALSE(b.clipboard->promise());
+}
+
+// The session moves to another agent, which gets a sync of its own that goes
+// on where the last one left off.
+TEST(ClipboardSync, TheNextPeerHearsOfWhatNobodyWasToldOf) {
+  auto here = std::make_shared<FakeClipboard>();
+  Side login_window(Fast(), here);  // where nobody says hello
+  login_window.sync.Begin();
+  here->Copy("copied at the login window");
+  for (int i = 0; i < 3; ++i) login_window.sync.PollOnce();
+  EXPECT_EQ(login_window.LoggedCount(), 0u);
+  login_window.sync.Stop();
+  ClipboardSync::Options o = Fast();
+  o.go_on_from = login_window.sync.position();
+  Side a(o, here), b(Server());
+  a.sync.Begin();
+  b.sync.Begin();
+  Exchange(a, b);
+  EXPECT_EQ(Paste(b, a, kMimeText), "copied at the login window");
+}
+
+TEST(ClipboardSync, TheNextPeerHearsOfACopyMadeInBetween) {
+  auto here = std::make_shared<FakeClipboard>();
+  here->Copy("from before the session");
+  Side first(Fast(), here);
+  first.sync.Begin();
+  first.sync.PollOnce();
+  first.sync.Stop();
+  ClipboardSync::Options o = Fast();
+  o.go_on_from = first.sync.position();
+  {
+    Side a(o, here), b(Server());
+    a.sync.Begin();
+    b.sync.Begin();
+    Exchange(a, b);
+    EXPECT_FALSE(b.clipboard->promise());  // not that
+  }
+  here->Copy("copied while it moved");
+  Side a(o, here), b(Server());
+  a.sync.Begin();
+  b.sync.Begin();
+  Exchange(a, b);
+  EXPECT_EQ(Paste(b, a, kMimeText), "copied while it moved");
+}
+
+TEST(ClipboardSync, TheNextPeerIsNotToldWhatTheLastOneKnew) {
+  // Its clipboard may hold something newer by now that this side never heard
+  // of (a password, say, which is not announced).
+  auto here = std::make_shared<FakeClipboard>();
+  ClipboardSync::Position left;
+  {
+    Side a(Fast(), here), b(Server());
+    a.sync.Begin();
+    b.sync.Begin();
+    Exchange(a, b);
+    here->Copy("told");
+    Exchange(a, b);
+    ASSERT_TRUE(b.clipboard->promise());
+    a.sync.Stop();
+    left = a.sync.position();
+  }
+  ClipboardSync::Options o = Fast();
+  o.go_on_from = left;
+  {
+    Side a(o, here), b(Server());
+    a.sync.Begin();
+    b.sync.Begin();
+    Exchange(a, b);
+    EXPECT_FALSE(b.clipboard->promise());
+    // Nor what came from it.
+    b.clipboard->Copy("from over there");
+    Exchange(a, b);
+    ASSERT_TRUE(here->promise());
+    a.sync.Stop();
+    o.go_on_from = a.sync.position();
+  }
+  Side a(o, here), b(Server());
+  a.sync.Begin();
+  b.sync.Begin();
+  Exchange(a, b);
   EXPECT_FALSE(b.clipboard->promise());
 }
 

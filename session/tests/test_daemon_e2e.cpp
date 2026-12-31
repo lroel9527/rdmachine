@@ -11,11 +11,15 @@
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+#include <vector>
 
+#include "fake_clipboard.h"
 #include "fake_desktop.h"
 #include "rdmachine/control_server.h"
+#include "rdmachine/ime_wire.h"
 #include "rdmachine/session/agent_host.h"
 #include "rdmachine/session/daemon.h"
+#include "rdmachine/session/ime_bridge.h"
 #include "rdmachine/session/media_host.h"
 #include "rdmachine/session/remote_session.h"
 
@@ -43,6 +47,8 @@ struct Seen {
   std::atomic<int> frames{0};
   std::atomic<int> moves{0};
   std::atomic<bool> moved_to_login_window{true};
+  // on_moved's calls and the input method states, in the order they came.
+  std::vector<std::string> told;
   std::mutex mu;
   std::string ended;
   std::string moving;
@@ -54,10 +60,24 @@ struct Seen {
     std::lock_guard l(mu);
     return ended;
   }
+  void Tell(const std::string& what) {
+    std::lock_guard l(mu);
+    told.push_back(what);
+  }
+  std::vector<std::string> Told() {
+    std::lock_guard l(mu);
+    return told;
+  }
 };
 
 void OnFrame(void* u, const rda_image*, const rda_rect*, size_t, const rda_frame_info*) {
   ++static_cast<Seen*>(u)->frames;
+}
+
+void OnMessage(void* u, uint32_t type, const uint8_t* payload, size_t n) {
+  if (type == kImeStateMessageType && DecodeImeState(std::string(reinterpret_cast<const char*>(payload), n))) {
+    static_cast<Seen*>(u)->Tell("ime state");
+  }
 }
 
 class DaemonE2E : public ::testing::Test {
@@ -122,6 +142,12 @@ class DaemonE2E : public ::testing::Test {
     mo.login_window = login_window;
     mo.audio_source = RDA_AUDIO_SOURCE_TEST;  // a computed signal: no device
     mo.virtual_desktop = BuildsInto(login_window ? login_desktops_ : user_desktops_);
+    if (!login_window) {
+      mo.clipboard = user_clipboard_;
+      // An input method that never connects: the server still says that it
+      // knows of the client's, as soon as the viewer is there.
+      mo.ime = std::make_shared<ImeBridge>("", nullptr, nullptr);
+    }
     return mo;
   }
 
@@ -141,7 +167,9 @@ class DaemonE2E : public ::testing::Test {
     rda_viewer_config_default(&o.viewer);
     o.viewer.user = &seen_;
     o.viewer.on_frame = &OnFrame;
+    o.viewer.on_message = &OnMessage;
     o.on_moved = [this](const SessionReady& r) {
+      seen_.Tell("moved");
       seen_.moved_to_login_window = r.login_window;
       ++seen_.moves;
     };
@@ -166,6 +194,7 @@ class DaemonE2E : public ::testing::Test {
   std::unique_ptr<AgentHost> login_agent_, user_agent_;
   std::shared_ptr<FakeDesktops> login_desktops_ = std::make_shared<FakeDesktops>();
   std::shared_ptr<FakeDesktops> user_desktops_ = std::make_shared<FakeDesktops>();
+  std::shared_ptr<FakeClipboard> user_clipboard_ = std::make_shared<FakeClipboard>();
   std::unique_ptr<RemoteSession> session_;
   Seen seen_;
 };
@@ -197,6 +226,32 @@ TEST_F(DaemonE2E, TheSessionFollowsTheUserFromTheLoginWindowToTheirDesktop) {
   EXPECT_TRUE(seen_.moved_to_login_window);
   EXPECT_TRUE(login_media_->session_running());
   EXPECT_FALSE(user_media_->session_running());
+}
+
+TEST_F(DaemonE2E, TheClipboardAndTheInputMethodAreThereAfterTheMove) {
+  auto here = std::make_shared<FakeClipboard>();
+  auto o = Options("alice");
+  o.clipboard = here;
+  ConnectResult r;
+  session_ = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(session_) << r.error << ": " << r.detail;
+  session_->DeliverMessages();
+  SetConsole(getuid(), "alice");
+  ASSERT_TRUE(WaitFor([&] { return seen_.moves.load() == 1; }, 30s)) << "ended: " << seen_.Ended();
+
+  // The user's agent says what it knows of the client's input method before
+  // the viewer even hears that it is let in. A window forgets the last
+  // server's on a move, so this has to come after it.
+  EXPECT_TRUE(WaitFor([&] { return seen_.Told().size() >= 2; }, 5s));
+  EXPECT_EQ(seen_.Told(), (std::vector<std::string>{"moved", "ime state"}));
+
+  // A picture copied over there now: offered here, and fetched when pasted.
+  ClipboardContent c;
+  c.formats.push_back({std::string(kMimePng), "a picture"});
+  c.formats.push_back({std::string(kMimeText), "its name"});
+  user_clipboard_->CopyContent(c);
+  ASSERT_TRUE(WaitFor([&] { return here->promise() != nullptr; }, 5s));
+  EXPECT_EQ(here->promise()->FetchFormat(std::string(kMimePng), nullptr, 5000), "a picture");
 }
 
 TEST_F(DaemonE2E, SomeoneElseLoggingInEndsTheSession) {

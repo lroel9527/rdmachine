@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -116,6 +117,15 @@ void SetSendTimeout(int fd, int ms) {
 }
 
 constexpr int kSendTimeoutMs = 10000;
+
+// What is written goes out at once. A step of the handshake is several small
+// writes, and so are its last one and the first messages after it: TCP by
+// itself holds the second one back until the first is acknowledged (Nagle's
+// algorithm), a whole round trip each time.
+void SendWithoutDelay(int fd) {
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
 
 // A TCP connection to host:port made within timeout_ms in all (every address
 // the name has is tried in turn), as a blocking socket; -1 with *error. The
@@ -483,6 +493,7 @@ std::unique_ptr<TlsConnection> TlsListener::Accept(int timeout_ms, std::string* 
     return nullptr;
   }
   SetSendTimeout(conn->net.fd, kSendTimeoutMs);
+  SendWithoutDelay(conn->net.fd);
   if ((ret = mbedtls_ssl_setup(&conn->ssl, &impl_->conf)) != 0) {
     if (error) *error = MbedError("TLS setup", ret);
     return nullptr;
@@ -540,6 +551,7 @@ std::unique_ptr<TlsConnection> TlsConnect(const std::string& host, uint16_t port
   impl->net.fd = ConnectTcp(host, port_str, timeout_ms, error);
   if (impl->net.fd < 0) return nullptr;
   SetSendTimeout(impl->net.fd, kSendTimeoutMs);
+  SendWithoutDelay(impl->net.fd);
   int ret;
   if ((ret = mbedtls_ssl_setup(&impl->ssl, &shared->conf)) != 0 ||
       (ret = mbedtls_ssl_set_hostname(&impl->ssl, host.c_str())) != 0) {

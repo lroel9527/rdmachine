@@ -1,15 +1,23 @@
 // TLS and the control protocol end to end over loopback.
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <thread>
+#include <vector>
 
 #include "fake_delegate.h"
+#include "far_path.h"
 #include "rdmachine/control_client.h"
 #include "rdmachine/control_server.h"
 #include "rdmachine/tls.h"
 
 using namespace rdm;
+using namespace std::chrono_literals;
 using rdm::testing::FakeDelegate;
+using rdm::testing::FarPath;
 
 namespace {
 
@@ -403,4 +411,137 @@ TEST_F(ControlTest, BothEndsKnowTheAddressPairOfTheConnection) {
   EXPECT_EQ(r.connection->peer_ip(), "127.0.0.1");  // where the picture goes
   std::lock_guard lock(delegate_.mu);
   EXPECT_EQ(delegate_.last_origin.local_ip, "127.0.0.1");  // where it is served from
+}
+
+// ---- a far path ------------------------------------------------------------
+
+TEST_F(ControlTest, ConnectingWaitsForTheServerTwice) {
+  FarPath path(server_->port(), 50ms);
+  auto o = Options();
+  o.port = path.port();
+  auto r = ConnectAndStartSession(o);
+  ASSERT_EQ(r.error, "") << r.detail;
+  EXPECT_EQ(r.session.key, delegate_.last_secrets.key);
+  // Once for TLS, once for hello, login and session together. (Until 7.6 for
+  // each of them: 4.)
+  EXPECT_EQ(path.round_trips(), 2);
+}
+
+TEST_F(ControlTest, ARefusalEndsAsBeforeOnAFarPath) {
+  // What follows the login was sent before its answer: the server turns that
+  // down too, but what the client reports is what became of the login.
+  FarPath path(server_->port(), 20ms);
+  auto o = Options();
+  o.port = path.port();
+  o.auth.password = "wrong";
+  EXPECT_EQ(ConnectAndStartSession(o).error, "bad_credentials");
+  o.auth.username = "bob";
+  EXPECT_EQ(ConnectAndStartSession(o).error, "not_console_user");
+  for (int i = 0; i < 3; ++i) ConnectAndStartSession(o);
+  auto r = ConnectAndStartSession(Options());
+  EXPECT_EQ(r.error, "rate_limited");
+  ASSERT_TRUE(r.retry_after_ms);
+  EXPECT_GT(*r.retry_after_ms, 0);
+  std::lock_guard lock(delegate_.mu);
+  EXPECT_EQ(delegate_.starts, 0);
+}
+
+TEST_F(ControlTest, ASessionThatCannotStartSaysWhyOnAFarPath) {
+  FarPath path(server_->port(), 20ms);
+  auto o = Options();
+  o.port = path.port();
+  o.request.display_index = 3;
+  EXPECT_EQ(ConnectAndStartSession(o).error, "no_display");
+}
+
+namespace {
+
+// A server of another base protocol: it answers the hello, says that it
+// cannot talk to this client, and closes without a look at the rest.
+void ServeAnotherProtocol(TlsListener& listener) {
+  std::string error;
+  std::unique_ptr<TlsConnection> conn;
+  for (int i = 0; i < 50 && !conn; ++i) conn = listener.Accept(100, &error);
+  ASSERT_TRUE(conn) << error;
+  ASSERT_TRUE(conn->ServerHandshake(5000, &error)) << error;
+  MessageChannel ch(*conn);
+  auto hello = ch.Receive(5000);
+  ASSERT_EQ(hello.status, MessageChannel::Received::kMessage);
+  ASSERT_TRUE(std::holds_alternative<ClientHello>(*hello.message));
+  ServerHello answer;
+  answer.protocol = kProtocolVersion + 1;
+  answer.server_name = "other";
+  ch.Send(answer);
+  ch.Send(Error{"incompatible", "server speaks another protocol"});
+  conn->Close();
+}
+
+// The sockets of this process that are an end of a connection to `port`.
+std::vector<int> SocketsOf(uint16_t port) {
+  std::vector<int> out;
+  for (int fd = 0; fd < 256; ++fd) {
+    sockaddr_in here{}, there{};
+    socklen_t a = sizeof here, b = sizeof there;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&here), &a) != 0 || here.sin_family != AF_INET ||
+        getpeername(fd, reinterpret_cast<sockaddr*>(&there), &b) != 0) {
+      continue;
+    }
+    if (ntohs(here.sin_port) == port || ntohs(there.sin_port) == port) out.push_back(fd);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(ControlClient, AnIncompatibleServerIsSaidToBeOne) {
+  std::string error;
+  auto listener = TlsListener::Listen("127.0.0.1", 0, Identity(), &error);
+  ASSERT_TRUE(listener) << error;
+  for (int far : {0, 1}) {
+    std::thread server([&] { ServeAnotherProtocol(*listener); });
+    FarPath path(listener->port(), 20ms);
+    ClientOptions o;
+    o.host = "127.0.0.1";
+    o.port = far ? path.port() : listener->port();
+    o.auth.username = "alice";
+    o.auth.password = "secret";
+    o.trust_server = [](const std::string&) { return true; };
+    o.timeout_ms = 5000;
+    auto r = ConnectAndStartSession(o);
+    EXPECT_EQ(r.error, "incompatible") << r.detail;
+    EXPECT_EQ(r.server.server_name, "other");
+    server.join();
+  }
+}
+
+TEST_F(ControlTest, NeitherEndWaitsForAnAcknowledgementToSendMore) {
+  // Nagle's algorithm would hold back the second small write of a flight for
+  // a round trip (which a proxy on this computer cannot show: here the
+  // acknowledgement is there at once).
+  auto r = ConnectAndStartSession(Options());
+  ASSERT_EQ(r.error, "") << r.detail;
+  const std::vector<int> ends = SocketsOf(server_->port());
+  ASSERT_EQ(ends.size(), 2u);
+  for (int fd : ends) {
+    int on = 0;
+    socklen_t len = sizeof on;
+    ASSERT_EQ(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, &len), 0);
+    EXPECT_NE(on, 0);
+  }
+}
+
+TEST_F(ControlTest, AClientThatGaveUpWaitingIsExpectedBack) {
+  // Its server is still building the desktop, or checking the password: when
+  // that is done it hears that the client went, and keeps the desktop for its
+  // next try.
+  auto o = Options();
+  o.timeout_ms = o.session_timeout_ms = 300;
+  delegate_.start_delay_ms = 700;
+  EXPECT_EQ(ConnectAndStartSession(o).error, "timeout");
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kCutOff);
+  delegate_.last_end.reset();
+  delegate_.start_delay_ms = 0;
+  delegate_.check_delay_ms = 700;
+  EXPECT_EQ(ConnectAndStartSession(o).error, "timeout");
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kCutOff);
 }

@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -31,7 +32,10 @@ class RemoteSession {
  public:
   struct Options {
     ClientOptions control;
-    rda_viewer_config viewer;  // the application's callbacks (rda_viewer_config_default first)
+    // The application's callbacks (rda_viewer_config_default first), for each
+    // picture connection of the session in turn. on_message: see
+    // DeliverMessages().
+    rda_viewer_config viewer;
     // Clipboard shared with the server (docs/protocol.md, "剪贴板"); null =
     // not shared. Only copies made after connecting are offered, and only
     // fetched when pasted over there. Clipboard messages are then not passed
@@ -65,12 +69,13 @@ class RemoteSession {
     std::function<void(const std::string& reason)> on_ended;
     // The server moved the session to another graphical session of that
     // computer (docs/protocol.md, "会话迁移"): there is a new picture
-    // connection (the old one's frames stop), and what the application told
-    // the old one (desktop size, input source, picture mode) has to be said
-    // again. Runs on the session's own thread.
+    // connection, and what the application told the old one (desktop size,
+    // input source, picture mode) has to be said again. The new one's
+    // messages come after this. Runs on the session's own thread.
     std::function<void(const SessionReady& session)> on_moved;
     // The server said the session is moving (session_moving, with its
-    // reason); on_moved or on_ended follows. Session thread.
+    // reason): there is no picture connection until on_moved, or on_ended,
+    // follows. Session thread.
     std::function<void(const std::string& reason)> on_moving;
     // true: nothing heard from the server for a few seconds (the network or
     // the server may be gone; on_ended follows if it stays silent); false:
@@ -84,24 +89,26 @@ class RemoteSession {
 
   ~RemoteSession();  // Close()
 
-  // Sends through the current picture connection (it changes when the
-  // session moves, so do not keep the viewer pointer). Thread-safe.
+  // The application has the session now, and hears what the server says
+  // (viewer.on_message): first what came since Start(), then the rest as it
+  // comes, in order. Until then all of it waits here. Call it once, from any
+  // thread but a callback's.
+  void DeliverMessages();
+
+  // Sends through the current picture connection (RDA_ERR_CLOSED while the
+  // session moves). Thread-safe.
   rda_status SendInput(const rda_input_event& ev);
   rda_status SendMessage(uint32_t type, const uint8_t* payload, size_t n);
   // In order with SendInput (rda_viewer_send_input_message): the client's
   // input method (docs/ime.md).
   rda_status SendInputMessage(uint32_t type, const uint8_t* payload, size_t n);
-  // On rdaccel's bulk channel (below the picture), and how much of it waits
-  // there (-1: not known).
-  rda_status SendBulkMessage(uint32_t type, const uint8_t* payload, size_t n);
-  int64_t BulkQueuedBytes() const;
   // Sound: pause it (the user turned it off in the menu): the server sends
   // nothing meanwhile (kAudioControlMessageType). Said again after a move.
   // The sound is also paused while this computer's output is muted (see
   // Options::output_muted). Thread-safe.
   void SetAudioPaused(bool paused);
   // Paused now, for whichever reason.
-  bool audio_paused() const { return sent_paused_; }
+  bool audio_paused() const;
   // Nobody can see the main picture (its window is hidden): the server sends
   // none until it is seen again (kPictureControlMessageType; an older server
   // goes on sending). Said again after a move. Thread-safe.
@@ -117,38 +124,55 @@ class RemoteSession {
   // rdaccel's payload bytes, without packet headers and resends. Still
   // valid after Close(). Thread-safe.
   uint64_t BytesReceived() const;
-  // The current viewer, for statistics and tests; may change on a move.
+  // The statistics of the current picture connection. Thread-safe.
+  rda_status ViewerStats(rda_viewer_stats* out) const;
+  // The current viewer, for tests: a move destroys it (null until on_moved).
   rda_viewer* viewer() const;
   SessionReady session() const;
   // Extended desktop (docs/protocol.md, "扩展桌面"): connects the picture
   // of session().extra_displays[i] with `config` (the application's
   // callbacks for that display's window) and waits until it is up. Blocks
   // up to a few seconds: not on the main thread, nor from a callback. A
-  // move (on_moved) drops the extra pictures; connect them again from the
-  // new session().
+  // move drops the extra pictures; connect them again from the new session(),
+  // after on_moved.
   bool ConnectExtra(size_t i, rda_viewer_config config, std::string* error);
   // Input for extra display i (its coordinates are its own picture's).
   rda_status SendExtraInput(size_t i, const rda_input_event& ev);
   // SetPicturePaused for extra display i.
   void SetExtraPicturePaused(size_t i, bool paused);
-  void CloseExtras();
   // Sends bye and tears everything down. Not from on_ended or a viewer callback.
   void Close();
 
  private:
-  RemoteSession() = default;
+  // One picture connection and all that belongs to it. A move ends it and
+  // makes another, which knows nothing of what was said on this one.
+  struct Picture;
+
+  RemoteSession();
+  // Makes the picture connection for `ready` and waits until it is up; null
+  // with *error if it does not come. Then it is the session's (Use).
+  std::unique_ptr<Picture> Connect(const SessionReady& ready, std::string* error);
+  void Use(std::unique_ptr<Picture> picture, const SessionReady& ready);
+  // Ends the current picture connection, if there is one.
+  void TakeDown();
+  // The application knows of `picture` now: its messages may go to it.
+  void Told(Picture* picture);
+  void DeliverWaiting();  // gate_mu_ held
+
   void KeepAlive();
-  // A session_ready while the session runs: the session moved. Connects the
-  // new picture and swaps it in; false if it cannot.
+  // A session_ready while the session runs: the session moved. Makes the new
+  // picture connection; false if it cannot.
   bool FollowMove(const SessionReady& ready);
-  // The viewer's callbacks go through these (user = this) so the session can
-  // take the clipboard messages; the rest are passed on to options_.viewer.
-  rda_viewer_config ViewerConfig();
+  // Tells the server what is paused, where it does not know it yet (mu_ held).
+  void SayPauses();
+  void CheckOutputMuted();
+
   std::string MediaHostAddress() const;
-  // The player for viewer_ when the session has sound (mu_ held); and the
-  // paused state sent to the server.
-  void StartPlayer();
-  void SendAudioPaused();
+  rda_state WaitConnected(rda_viewer* v) const;
+  // The viewer's callbacks go through these (user = its Picture), so that the
+  // session can take the clipboard's messages and hold the others back; the
+  // rest are passed on to options_.viewer.
+  rda_viewer_config ViewerConfig(Picture* picture) const;
   static void OnStreamInfo(void* user, int32_t width, int32_t height);
   static void OnFrame(void* user, const rda_image* bgra, const rda_rect* changed, size_t changed_count,
                       const rda_frame_info* info);
@@ -158,25 +182,28 @@ class RemoteSession {
 
   Options options_;
   std::unique_ptr<ClientConnection> control_;
-  mutable std::mutex mu_;  // guards viewer_ and session_ once the session runs
-  SessionReady session_;
-  rda_viewer* viewer_ = nullptr;
-  void Retire(rda_viewer* v);  // before it is destroyed: keeps its count
-  std::atomic<uint64_t> retired_bytes_{0};
-  std::vector<rda_viewer*> extras_;  // by extra display; null: not connected (guarded by mu_)
-  rda_audio_player* player_ = nullptr;  // plays viewer_'s sound; destroyed before it (guarded by mu_)
-  std::atomic<bool> audio_paused_{false};  // what the user asked for (SetAudioPaused)
-  std::atomic<bool> output_muted_{false};  // this computer's output is muted (KeepAlive checks)
-  std::atomic<bool> sent_paused_{false};   // what the server was last told
-  std::mutex pause_mu_;                    // keeps what is sent in order
-  std::atomic<bool> picture_paused_{false};
-  // Tells the server when either reason changed what it should do; `again`:
-  // say it even if not (a new picture connection after a move).
-  void UpdateAudioPaused(bool again);
-  void CheckOutputMuted();
+  int revision_ = 0;       // negotiated at the hello
   int media_wait_ms_ = 0;  // how long a picture connection gets; longer on a far link (Start)
-  int revision_ = 0;     // negotiated at the hello
-  std::unique_ptr<ClipboardSync> clipboard_;  // outlives viewer_
+
+  // Every key and mouse move takes it: nothing slow is done under it.
+  // Guards what follows, but for one thing: only thread_ (before it runs:
+  // Start(); after: Close()) replaces picture_, and may read it without.
+  mutable std::mutex mu_;
+  std::unique_ptr<Picture> picture_;  // null while the session moves, and at the end
+  SessionReady session_;
+  uint64_t retired_bytes_ = 0;   // what picture connections that are gone received
+  bool audio_paused_ = false;    // what the user asked for (SetAudioPaused)
+  bool output_muted_ = false;    // this computer's output is muted (thread_ checks)
+  bool picture_paused_ = false;  // nobody sees the main picture (SetPicturePaused)
+
+  // The application's messages wait until it has the session, and until it
+  // knows of the picture connection they come from. Taken before mu_ (the
+  // application may send something when it gets one).
+  std::mutex gate_mu_;
+  bool has_session_ = false;
+  Picture* told_ = nullptr;
+
+  std::optional<ClipboardSync::Position> clipboard_left_;  // where the last picture's clipboard left off (thread_'s)
   std::atomic<bool> stop_{false};
   std::string lost_;  // why the session ended, if it was lost: the bye says so. thread_'s until it is joined
   std::thread thread_;

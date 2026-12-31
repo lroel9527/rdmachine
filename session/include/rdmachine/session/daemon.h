@@ -6,12 +6,18 @@
 // the console changes hands (someone logs in at the login window, logs out,
 // switches users), the session moves to the new owner's agent on the same
 // control connection, or ends if the new owner is someone else.
+//
+// It also looks after its agents. An agent works through what it is asked on
+// one thread, so one that hangs in the end of a session answers nothing ever
+// again, and nobody could connect any more. One that is that far behind with
+// an answer is ended; launchd starts it again.
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
-#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,6 +66,16 @@ struct DaemonOptions {
   // before sharing them as they are. The client waits a little longer
   // (control_client.h).
   int reply_timeout_ms = 30000;
+  // Ending one takes a few seconds: its desktop goes, and the displays are
+  // put back.
+  int end_timeout_ms = 5000;
+  // An agent that has still not answered this long after nobody waits for
+  // the answer any more is not slow, it hangs: it is ended. (The end of a
+  // session was seen to take 2 to 4 seconds. A client that comes back in the
+  // meantime waits 35, and gets its session from the next agent by then.)
+  int hang_grace_ms = 15000;
+  // Ends the process at the other end of an agent's socket. Empty: SIGKILL.
+  std::function<void(int64_t pid)> end_agent;
 };
 
 class Daemon : public ServerDelegate {
@@ -83,6 +99,13 @@ class Daemon : public ServerDelegate {
   bool has_active_agent();
 
  private:
+  // Something an agent was asked. Its reply is guarded by mu_.
+  struct Asked {
+    int64_t id = 0;
+    std::string what;   // the request's type
+    int limit_ms = 0;   // how long the answer is waited for
+    std::optional<nlohmann::json> reply;
+  };
   struct Agent {
     int64_t id = 0;
     std::string kind;  // "aqua" or "loginwindow"
@@ -93,15 +116,31 @@ class Daemon : public ServerDelegate {
     std::atomic<bool> gone{false};
     std::atomic<bool> leaving{false};  // said it is quitting (not a crash)
     std::chrono::steady_clock::time_point gone_at{};  // guarded by mu_
+    // What it was asked and has not answered yet, in order; it is at the
+    // first of these, since busy_since_ms (AwakeMs). Guarded by mu_, as is:
+    std::deque<std::shared_ptr<Asked>> asked;
+    int64_t busy_since_ms = 0;
+    bool hung = false;  // it was ended for that
   };
   void AcceptLoop();
   void ReadLoop(std::shared_ptr<Agent> agent);
   void Handle(const std::shared_ptr<Agent>& agent, const nlohmann::json& m);
   // The agent of the console's owner (newest first); null if none.
   std::shared_ptr<Agent> ActiveAgentLocked(const ConsoleOwner& console);
+  // The same for a session that starts now: when that agent has just been
+  // ended because it hung, waits until launchd has started it again.
+  std::shared_ptr<Agent> AgentForStart(std::chrono::steady_clock::time_point until);
   ConsoleOwner Console();
-  // Sends a request and waits for the reply with the same "id".
-  std::optional<nlohmann::json> Request(const std::shared_ptr<Agent>& agent, nlohmann::json m, int timeout_ms);
+  // Sends a request, which should be answered within limit_ms.
+  std::shared_ptr<Asked> Ask(const std::shared_ptr<Agent>& agent, nlohmann::json m, int limit_ms);
+  std::shared_ptr<Asked> AskToEnd(const std::shared_ptr<Agent>& agent, SessionEnd how);
+  // Waits for the answer until `until`. None when the agent goes, or
+  // (`start`) when the start of a session is to be given up.
+  std::optional<nlohmann::json> Answer(const std::shared_ptr<Agent>& agent, const std::shared_ptr<Asked>& asked,
+                                       std::chrono::steady_clock::time_point until, bool start = false);
+  // Reader thread, when there is nothing to read: ends the agent if it is
+  // that far behind with an answer that it must hang.
+  bool EndIfHung(const std::shared_ptr<Agent>& agent);
   void Log(const std::string& line);
 
   const DaemonOptions options_;
@@ -114,10 +153,11 @@ class Daemon : public ServerDelegate {
   std::map<int64_t, std::shared_ptr<Agent>> agents_;
   int64_t next_agent_id_ = 1;
   int64_t next_request_id_ = 1;
-  std::map<int64_t, nlohmann::json> replies_;  // request id -> reply
-  std::set<int64_t> waiting_;                  // requests still waited for; other replies are dropped
   std::shared_ptr<Agent> session_agent_;       // where the running session is
   std::shared_ptr<Agent> kept_agent_;          // where the last one was, if it was cut off: it may keep its desktop
+  std::shared_ptr<Agent> hung_agent_;          // the last one that was ended because it hung, until it is back
+  bool starting_ = false;  // a session is being started: one at a time
+  bool give_up_ = false;   // ... and a newer client wants one, so this one is not waited for any more
   // The session's server was stopped on purpose (see CheckSession).
   struct Stopped {
     bool active = false;

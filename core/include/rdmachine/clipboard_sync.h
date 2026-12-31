@@ -139,6 +139,12 @@ class ClipboardSync {
   // example the media connection is not up yet).
   using SendFn = std::function<bool(uint32_t type, std::string_view payload)>;
 
+  // Where one of these left the clipboard.
+  struct Position {
+    int64_t change_count = 0;  // as last seen, or as its own write left it
+    bool untold = false;       // what is there was copied here meanwhile, and the peer never heard of it
+  };
+
   struct Options {
     ClipboardMode mode = ClipboardMode::kBoth;
     // Plain text to and from a peer of an older version, which takes it as
@@ -159,9 +165,11 @@ class ClipboardSync {
     // A peer that has not said hello this long after this side's hello is an
     // older version (plain text only); until then a copy waits.
     int hello_wait_ms = 1500;
-    // Announce what is on the clipboard when syncing starts. Otherwise only
-    // later copies are announced.
-    bool send_on_start = false;
+    // Only what is copied from the start on is announced. A session that
+    // moved to another agent began earlier: where its last ClipboardSync left
+    // off (position()), so that a copy made here while it moved, or while it
+    // was at the login window (which shares no clipboard), is not lost.
+    std::optional<Position> go_on_from;
     // Cumulative count of picture frames skipped for congestion (the
     // server's rdaccel host knows it); a large paste slows down when it
     // rises.
@@ -197,6 +205,8 @@ class ClipboardSync {
   // Stops and joins the thread. Promises on the clipboard give nothing from
   // then on.
   void Stop();
+  // After Stop(): for the next one, when the session moves (go_on_from).
+  Position position() const { return {seen_count_, untold_}; }
 
   // A clipboard message from the peer. Any thread, never blocks on the
   // clipboard: the work is done on the sync thread.
@@ -255,6 +265,7 @@ class ClipboardSync {
   // Sync thread only.
   int64_t seen_count_ = 0;
   bool send_pending_ = false;  // the local clipboard changed and is not announced yet
+  bool untold_ = false;        // Position::untold
   std::optional<ClipboardContent> last_synced_;  // last content announced or received
   bool hello_sent_ = false;
   uint64_t hello_sent_us_ = 0;

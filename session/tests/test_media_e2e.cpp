@@ -142,6 +142,14 @@ class MediaE2EDesktop : public MediaE2E {
  protected:
   void Configure(MediaHostOptions& mo) override {
     mo.virtual_desktop = BuildsInto(desktops_);
+    mo.start_capture = [s = starts_](rda_host* h) {
+      if (s->to_fail > 0) {
+        --s->to_fail;
+        return RDA_ERR_UNSUPPORTED;
+      }
+      ++s->done;
+      return rda_host_start_capture(h);
+    };
   }
 
   static void Ask(RemoteSession& s, const DesktopSpec& d) {
@@ -152,6 +160,11 @@ class MediaE2EDesktop : public MediaE2E {
   }
 
   std::shared_ptr<FakeDesktops> desktops_ = std::make_shared<FakeDesktops>();
+  // Starts of the capture: how many of the next ones fail, and how many did not.
+  struct Starts {
+    std::atomic<int> to_fail{0}, done{0};
+  };
+  std::shared_ptr<Starts> starts_ = std::make_shared<Starts>();
 };
 
 // A server in the login window session (inject_input stays off, so nothing
@@ -191,6 +204,7 @@ TEST_F(MediaE2EDesktop, BuildsTheDesktopTheClientAsksFor) {
   ConnectResult r;
   auto s = RemoteSession::Start(std::move(o), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   // Built as planned (whole points), and the client is told what it got.
   ASSERT_TRUE(s->session().desktop);
   EXPECT_EQ(*s->session().desktop, (DesktopSpec{2878, 1800, 2.0}));
@@ -225,6 +239,25 @@ TEST_F(MediaE2EDesktop, BuildsTheDesktopTheClientAsksFor) {
   EXPECT_TRUE(WaitFor([&] { return !media_->session_running(); }));
   EXPECT_EQ(desktops_->Removed(), 1);
   EXPECT_FALSE(media_->Status().desktop);
+}
+
+TEST_F(MediaE2EDesktop, ACaptureThatDoesNotStartAfterAResizeIsTriedAgain) {
+  Frames frames;
+  auto o = Options(&frames);
+  o.control.request.desktop = DesktopSpec{2880, 1800, 2.0};
+  ConnectResult r;
+  auto s = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  EXPECT_TRUE(WaitFor([&] { return frames.count > 0; }));
+  EXPECT_EQ(starts_->done, 1);
+  // The system does not list the display in time, say.
+  starts_->to_fail = 2;
+  Ask(*s, DesktopSpec{2048, 1536, 2.0});
+  EXPECT_TRUE(WaitFor([&] { return desktops_->Sizes().size() == 2; }));
+  ASSERT_TRUE(WaitFor([&] { return starts_->done == 2; })) << "it was not tried again";
+  EXPECT_EQ(starts_->to_fail, 0);
+  const int before = frames.count;
+  EXPECT_TRUE(WaitFor([&] { return frames.count > before; })) << "the picture stands still";
 }
 
 TEST_F(MediaE2EDesktop, ADroppedClientFindsItsDesktopAgain) {
@@ -289,6 +322,7 @@ TEST_F(MediaE2EDesktop, SharesTheDisplayAsItIsWhenTheDesktopCannotBeBuilt) {
   ConnectResult r;
   auto s = RemoteSession::Start(std::move(o), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   EXPECT_FALSE(s->session().desktop);
   EXPECT_TRUE(WaitFor([&] { return frames.count > 0; }));
   EXPECT_EQ(frames.width, s->session().displays[0].width);
@@ -318,6 +352,7 @@ TEST_F(MediaE2E, PictureArrivesOverUdp) {
   ConnectResult r;
   auto s = RemoteSession::Start(Options(&frames), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   EXPECT_EQ(s->session().port, media_port_);
   ASSERT_FALSE(s->session().displays.empty());
   EXPECT_TRUE(WaitFor([&] { return frames.count > 0; }));
@@ -359,6 +394,7 @@ TEST_F(MediaE2E, TextModeIsAskedForAtTheStartAndChangedWhileRunning) {
   ConnectResult r;
   auto s = RemoteSession::Start(std::move(o), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   EXPECT_TRUE(WaitFor([&] { return frames.count > 0; }));
   EXPECT_TRUE(media_->Status().text_mode);
   EXPECT_TRUE(WaitFor([&] { return frames.stats_text_mode.load(); }));  // the overlay is told
@@ -386,6 +422,7 @@ TEST_F(MediaE2E, NothingIsSentWhileTheClientsWindowIsHidden) {
   ConnectResult r;
   auto s = RemoteSession::Start(Options(&frames), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   ASSERT_TRUE(WaitFor([&] { return frames.count > 0; }));
   s->SetPicturePaused(true);
   // What was on its way arrives; from then on nothing, whatever the screen
@@ -677,6 +714,7 @@ TEST_F(MediaE2EAudio, SoundReachesTheClient) {
   ConnectResult r;
   auto s = RemoteSession::Start(std::move(o), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   EXPECT_TRUE(s->session().audio);
   EXPECT_TRUE(s->audio_playing());
   EXPECT_TRUE(WaitFor([&] { return ViewerStats(s->viewer()).audio_packets > 0; }, 5s));
@@ -699,6 +737,7 @@ TEST_F(MediaE2EAudio, NoSoundForAClientThatDidNotAsk) {
   ConnectResult r;
   auto s = RemoteSession::Start(Options(&frames), &r);  // audio = false
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   EXPECT_FALSE(s->session().audio);
   EXPECT_EQ(s->session().audio_reason, "");  // it did not ask: no reason to give
   EXPECT_FALSE(s->audio_playing());
@@ -720,6 +759,7 @@ TEST_F(MediaE2EAudio, PausedSendsNothing) {
   ConnectResult r;
   auto s = RemoteSession::Start(std::move(o), &r);
   ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
   ASSERT_TRUE(WaitFor([&] { return ViewerStats(s->viewer()).audio_packets > 0; }, 5s));
   s->SetAudioPaused(true);
   EXPECT_TRUE(WaitFor([&] { return media_->Status().audio_status.state == RDA_AUDIO_STATE_PAUSED; }));

@@ -83,15 +83,29 @@ ConnectResult ConnectAndStartSession(const ClientOptions& options) {
   auto client = std::make_unique<ClientConnection>(std::move(conn));
   MessageChannel& ch = client->channel();
 
+  // All there is to say goes at once: a good answer changes nothing in what
+  // is said next, and waiting for each took a round trip apiece. The server
+  // (of any version) takes one message after the other. What follows a login
+  // it refuses it turns down as out of place, but answers the login first,
+  // and that answer is the one read here.
   ClientHello hello;
   hello.client_name = options.client_name;
   hello.client_version = VersionString();
-  if (!ch.Send(hello)) {
+  if (!ch.SendTogether({hello, options.auth, options.request})) {
     result.error = "connection_closed";
     return result;
   }
   Message m;
-  if (!Next(ch, options.timeout_ms, &result, &m)) return result;
+  auto answer = [&](int timeout_ms) {
+    if (Next(ch, timeout_ms, &result, &m)) return true;
+    // The server may be at it still and start the session yet. It was not the
+    // user who gave that up, and the client is likely to be back: said in the
+    // bye, or the desktop goes (docs/protocol.md, "断线后接着用").
+    if (result.error == "timeout") client->Close("connection_lost");
+    return false;
+  };
+
+  if (!answer(options.timeout_ms)) return result;
   const auto* server = Expect<ServerHello>(m, &result);
   if (!server) return result;
   result.server = *server;
@@ -101,11 +115,7 @@ ConnectResult ConnectAndStartSession(const ClientOptions& options) {
   }
   result.revision = NegotiatedRevision(kProtocolRevision, server->revision);
 
-  if (!ch.Send(options.auth)) {
-    result.error = "connection_closed";
-    return result;
-  }
-  if (!Next(ch, options.timeout_ms, &result, &m)) return result;
+  if (!answer(options.timeout_ms)) return result;
   const auto* auth = Expect<AuthResult>(m, &result);
   if (!auth) return result;
   if (!auth->ok) {
@@ -114,11 +124,7 @@ ConnectResult ConnectAndStartSession(const ClientOptions& options) {
     return result;
   }
 
-  if (!ch.Send(options.request)) {
-    result.error = "connection_closed";
-    return result;
-  }
-  if (!Next(ch, std::max(options.timeout_ms, options.session_timeout_ms), &result, &m)) return result;
+  if (!answer(std::max(options.timeout_ms, options.session_timeout_ms))) return result;
   const auto* ready = Expect<SessionReady>(m, &result);
   if (!ready) return result;
   result.session = *ready;

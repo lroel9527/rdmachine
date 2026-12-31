@@ -353,6 +353,7 @@ int main(int argc, char** argv) {
     }
     return 1;
   }
+  session->DeliverMessages();
   if (copying) {
     std::thread([copying, copy_files] {
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -499,8 +500,7 @@ int main(int argc, char** argv) {
   if (opts.audio) {
     rda_viewer_stats vs{};
     vs.struct_size = sizeof(vs);
-    rda_viewer* v = session->viewer();
-    if (v && rda_viewer_get_stats(v, &vs) != RDA_OK) vs = rda_viewer_stats{};
+    if (session->ViewerStats(&vs) != RDA_OK) vs = rda_viewer_stats{};
     const rdm::SessionReady ready = session->session();
     std::printf("sound: %s, %llu packets, %llu bytes, %llu concealed, %llu underruns, buffer %d ms, target %d ms\n",
                 ready.audio ? "on" : ("off (" + (ready.audio_reason.empty() ? std::string("older server") : ready.audio_reason) + ")").c_str(),

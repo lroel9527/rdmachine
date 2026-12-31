@@ -38,6 +38,9 @@ class ClientConnection {
   // The server's address this connection reached (the picture connection
   // goes to the same one, not to a fresh lookup of the host name).
   const std::string& peer_ip() const { return conn_->peer_ip(); }
+  // Wakes a Receive() another thread waits in, which then says kClosed, as
+  // does every later one. Sending still works. Any thread.
+  void StopReceiving() { conn_->Shutdown(); }
   // Sends bye (once) and closes.
   void Close(const std::string& reason);
 

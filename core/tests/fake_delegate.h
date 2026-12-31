@@ -12,6 +12,7 @@ class FakeDelegate : public ServerDelegate {
  public:
   std::string ServerName() override { return "test-mac"; }
   bool CheckPassword(const std::string& user, const std::string& pass, std::string* error) override {
+    if (const int ms = check_delay_ms.load(); ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     if (user == "alice" && pass == "secret") return true;
     if (user == "bob") {
       *error = "not_console_user";
@@ -67,7 +68,7 @@ class FakeDelegate : public ServerDelegate {
     return c;
   }
 
-  std::atomic<int> start_delay_ms{0};
+  std::atomic<int> check_delay_ms{0}, start_delay_ms{0};
   std::mutex mu;
   bool busy = false;
   int starts = 0, ends = 0;
