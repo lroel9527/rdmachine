@@ -26,7 +26,6 @@ namespace {
 
 using microphone::Device;
 
-constexpr size_t kPiece = 240;   // 5 ms at a time from the jitter buffer
 constexpr size_t kSpare = 480;   // 10 ms more than one cycle: for a thread that wakes late
 constexpr double kStalledS = 2;  // the device asked for nothing this long: it is dead
 
@@ -96,7 +95,10 @@ class DriverMicrophone final : public MicrophoneDevice {
     return who;
   }
 
-  void Sound(bool on) override { sound_.store(on, std::memory_order_release); }
+  void Sound(bool on) override {
+    if (on && !sound_.load(std::memory_order_relaxed)) recordings_.fetch_add(1, std::memory_order_relaxed);
+    sound_.store(on, std::memory_order_release);
+  }
 
  private:
   // Real time.
@@ -124,19 +126,31 @@ class DriverMicrophone final : public MicrophoneDevice {
   void Reader() {
     pthread_setname_np("rdmachine microphone");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    float piece[kPiece];
+    std::vector<float> piece(kRing, 0.0f);
+    uint32_t recording = 0;
     for (;;) {
       semaphore_wait(wake_);
       if (done_) return;
-      const size_t ready = std::min(cycle_.load(std::memory_order_relaxed) + kSpare, kRing - kPiece);
-      while (sound_.load(std::memory_order_acquire) &&
-             written_.load(std::memory_order_relaxed) - taken_.load(std::memory_order_acquire) < ready) {
-        cb_.read(piece, kPiece);
-        const size_t w = written_.load(std::memory_order_relaxed);
-        for (size_t i = 0; i < kPiece; ++i) ring_[(w + i) % kRing] = piece[i];
-        written_.store(w + kPiece, std::memory_order_release);
+      if (!sound_.load(std::memory_order_acquire)) continue;
+      if (const uint32_t now = recordings_.load(std::memory_order_relaxed); now != recording) {
+        recording = now;  // the spare is silence at first: it is not taken from the client's sound
+        std::fill_n(piece.begin(), kSpare, 0.0f);
+        Put(piece.data(), kSpare);
       }
+      // A cycle's worth in one go, which is what the jitter buffer reckons with.
+      const size_t wanted = std::min(cycle_.load(std::memory_order_relaxed) + kSpare, kRing);
+      const size_t ready = written_.load(std::memory_order_relaxed) - taken_.load(std::memory_order_acquire);
+      if (ready >= wanted) continue;
+      cb_.read(piece.data(), wanted - ready);
+      Put(piece.data(), wanted - ready);
     }
+  }
+  // The reader thread; there is room.
+  void Put(const float* p, size_t n) {
+    const size_t w = written_.load(std::memory_order_relaxed);
+    n = std::min(n, kRing - (w - taken_.load(std::memory_order_acquire)));
+    for (size_t i = 0; i < n; ++i) ring_[(w + i) % kRing] = p[i];
+    written_.store(w + n, std::memory_order_release);
   }
 
   void Listen(AudioObjectID id, AudioObjectPropertySelector what, bool on) {
@@ -164,6 +178,7 @@ class DriverMicrophone final : public MicrophoneDevice {
   std::vector<float> ring_ = std::vector<float>(kRing);
   std::atomic<size_t> written_{0}, taken_{0}, cycle_{512};
   std::atomic<bool> sound_{false}, done_{false};
+  std::atomic<uint32_t> recordings_{0};
   semaphore_t wake_ = 0;
   std::thread reader_;
 };
