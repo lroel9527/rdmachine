@@ -1,6 +1,7 @@
 #include "app_delegate.h"
 
 #include "client_support.h"
+#include "keyboard_grab.h"
 #include "remote_window.h"
 
 using namespace rdmclient;
@@ -174,6 +175,7 @@ using namespace rdmclient;
   // are on their way (Finder shows nothing until they are all here).
   NSStatusItem* _statusItem;
   NSMenu* _statusMenu;
+  KeyboardGrab* _keyboardGrab;
   NSTimer* _statusTimer;
   BOOL _statusMenuOpen;
   NSString* _statusSymbol;  // the icon now shown (nil: the ring)
@@ -262,6 +264,12 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   _knownHosts = std::make_unique<rdm::KnownHosts>(rdm::DefaultConfigDir() + "/known_hosts");
   [self buildMenu];
   [self buildStatusItem];
+  _keyboardGrab = [[KeyboardGrab alloc] initWithTarget:^RemoteWindowController* {
+    // Whose window has the keyboard: a remote window's, or an extra display's.
+    id owner = NSApp.keyWindow.delegate;
+    if (![owner isKindOfClass:RemoteWindowController.class] || ![owner takesSystemShortcuts]) return nil;
+    return owner;
+  }];
   _connectWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 244)
                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                  backing:NSBackingStoreBuffered
@@ -1046,6 +1054,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     item.state = item.tag == static_cast<NSInteger>(CurrentInputMode()) ? NSControlStateValueOn : NSControlStateValueOff;
   } else if (item.action == @selector(toggleUseAllDisplays:)) {
     item.state = UseAllDisplays() ? NSControlStateValueOn : NSControlStateValueOff;
+  } else if (item.action == @selector(toggleGrabShortcuts:)) {
+    item.state = GrabShortcuts() ? NSControlStateValueOn : NSControlStateValueOff;
+    item.title = GrabShortcuts() && !GrabShortcutsWorks() ? @"全屏时系统快捷键发给对方（还没有辅助功能权限）"
+                                                          : @"全屏时系统快捷键发给对方";
   } else if (item.action == @selector(togglePlaySound:)) {
     item.state = PlaySound() ? NSControlStateValueOn : NSControlStateValueOff;
   } else if (item.action == @selector(toggleObserveOnly:)) {
@@ -1090,6 +1102,15 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 - (void)setUpscaler:(NSMenuItem*)item {
   SetUpscaler(static_cast<Upscaler>(item.tag));
   [NSNotificationCenter.defaultCenter postNotificationName:kUpscalerChanged object:nil];
+}
+
+// Turned on without the permission: macOS asks for it, and it works from the
+// next time this application comes to the front.
+- (void)toggleGrabShortcuts:(NSMenuItem*)item {
+  const bool on = !GrabShortcuts();
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:kGrabShortcutsKey];
+  if (on) AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{(__bridge NSString*)kAXTrustedCheckOptionPrompt : @YES});
+  [_keyboardGrab update];
 }
 
 - (void)toggleUseAllDisplays:(NSMenuItem*)item {
@@ -1244,6 +1265,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   all.target = self;
   all.state = UseAllDisplays() ? NSControlStateValueOn : NSControlStateValueOff;
   all.toolTip = @"全屏时，这台 Mac 的每块屏幕都对应那台 Mac 上的一块显示器（扩展桌面），按这里屏幕的排列放好。";
+  NSMenuItem* grab = [view addItemWithTitle:@"全屏时系统快捷键发给对方" action:@selector(toggleGrabShortcuts:) keyEquivalent:@""];
+  grab.target = self;
+  grab.toolTip = @"远程窗口全屏并且在最前面时，⌘Tab、⌘空格、⌃方向键、截屏等系统快捷键作用在那台 Mac 上，像坐在它前面一样。"
+                 @"切换输入法、表情、强制退出留在这台 Mac。按 ⌃⌥⌘F 退出全屏，键盘就还给这台 Mac。需要辅助功能权限。";
   NSMenuItem* observe = [view addItemWithTitle:@"只观看（不控制）" action:@selector(toggleObserveOnly:) keyEquivalent:@"o"];
   observe.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
   observe.target = self;
@@ -1501,6 +1526,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   opts.viewer.on_stream_info = &OnStreamInfo;
   opts.viewer.on_frame = &OnFrame;
   opts.viewer.on_cursor = &OnCursor;
+  opts.viewer.sharp_cursor = 1;
   opts.viewer.on_message = &OnMessage;
   // Text, rich text, images, files and folders copied on either Mac can be
   // pasted on the other; they only cross when they are pasted (both ways

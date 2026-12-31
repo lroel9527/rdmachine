@@ -1289,8 +1289,9 @@ void MediaHost::LogInput() {
     std::lock_guard in(inject_mu_);
     if (input_events_ == input_logged_) return;
     std::string kinds;
-    const char* names[] = {"", "move", "down", "up", "scroll", "key-down", "key-up", "text", "pinch"};
-    for (int k = 1; k < 9; ++k) {
+    const char* names[] = {"",       "move", "down",  "up",              "scroll",     "key-down",
+                           "key-up", "text", "pinch", "trackpad-scroll", "smart-zoom", "rotate"};
+    for (int k = 1; k < 12; ++k) {
       if (input_kinds_ & (1u << k)) kinds += std::string(kinds.empty() ? "" : ",") + names[k];
     }
     line = "input from the client: " + std::to_string(input_events_) + " events (" + kinds + "), " +

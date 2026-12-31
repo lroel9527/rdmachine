@@ -14,6 +14,7 @@
 // Its text input context whether or not it offers one to macOS now (see
 // -inputContext): for the input method calls the session makes itself.
 - (NSTextInputContext*)imeContext;
+- (void)newSession;
 @property(nonatomic) BOOL pointerInside;
 // Mouse moves count even when the window is not the key one: the windows of
 // an extended desktop, where the pointer goes from screen to screen.
@@ -74,12 +75,18 @@
 // An extra display's window, full size on `screen`, its picture and input
 // going through `parent`'s session.
 - (instancetype)initExtraFor:(RemoteWindowController*)parent index:(NSUInteger)index screen:(NSScreen*)screen;
-- (void)sendExtra:(NSUInteger)index event:(const rda_input_event&)ev;
+- (rda_status)sendExtra:(NSUInteger)index event:(const rda_input_event&)ev;
 - (void)extraConnected;
 - (void)pauseExtra:(NSUInteger)index paused:(BOOL)paused;
 - (void)toggleFullScreenFromExtra;
 - (void)endSession;
 - (void)send:(const rda_input_event&)ev;
+// The same, for a kind the server may be too old to take: NO then (nothing
+// went).
+- (BOOL)sendGesture:(const rda_input_event&)ev;
+// Full screen and live: the system's shortcuts go to the server if the user
+// wants that (keyboard_grab.h).
+- (BOOL)takesSystemShortcuts;
 // The picture's pixel under a point of the view; NO outside the picture,
 // unless `clamp` (then the nearest pixel of it).
 - (BOOL)streamPoint:(NSPoint)p x:(int32_t*)x y:(int32_t*)y clamp:(BOOL)clamp;

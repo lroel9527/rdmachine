@@ -12,7 +12,8 @@ target_link_libraries(rdm_upscaler PUBLIC rdaccel::rdaccel
   "-framework Foundation" "-framework IOSurface" "-framework Metal" "-framework MetalFX")
 
 # Mac client: native AppKit app built on rdaccel's viewer.
-add_executable(rdmachine-client main.mm app_delegate.mm remote_window.mm client_support.mm input_source_icon.mm)
+add_executable(rdmachine-client main.mm app_delegate.mm remote_window.mm client_support.mm keyboard_grab.mm
+  input_source_icon.mm)
 target_compile_options(rdmachine-client PRIVATE -fobjc-arc)
 target_link_libraries(rdmachine-client PRIVATE rdmachine::session rdm_upscaler
   "-framework AppKit" "-framework IOSurface" "-framework QuartzCore")

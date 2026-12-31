@@ -1,5 +1,7 @@
 #include "remote_window.h"
 
+#include "keyboard_grab.h"
+
 #include "upscaler_model.h"
 
 #include <deque>
@@ -77,8 +79,11 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
 @implementation RemoteView {
   NSTrackingArea* _tracking;
   double _scrollX, _scrollY;  // fractions of a line not sent yet
-  BOOL _pinching;             // a pinch that began in the picture is under way
-  double _pinch;              // what of it is not sent yet, in 1/RDA_MAGNIFY_ONE
+  double _pointsX, _pointsY;  // ... of a point, scrolling with a trackpad
+  BOOL _scrolling;            // two fingers began to scroll in the picture and go on (or their momentum does)
+  BOOL _lines;                // the server takes wheel lines only, as the last try showed
+  BOOL _gesturing;            // a pinch or a turn that began in the picture is under way
+  double _gestured;           // what of it is not sent yet, in the wire's unit
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -95,6 +100,11 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
 
 - (NSTextInputContext*)imeContext {
   return [super inputContext];
+}
+
+// A new session: nothing of the last one goes on, and its server may take more.
+- (void)newSession {
+  _scrolling = _gesturing = _lines = NO;
 }
 
 - (void)updateTrackingAreas {
@@ -134,6 +144,9 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
   if (kind != RDA_INPUT_MOUSE_MOVE) {
     ev.code = ButtonOf(e);
     if (ev.code == 0) return;
+    // Which click in a row it is, as this Mac counted (by its double-click
+    // speed): the network may change the time between two of them.
+    ev.delta_x = static_cast<int32_t>(e.clickCount);
   }
   ev.modifiers = Modifiers(e.modifierFlags);
   [self.owner send:ev];
@@ -156,9 +169,58 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
 - (void)otherMouseDown:(NSEvent*)e { [self pointer:e kind:RDA_INPUT_MOUSE_DOWN]; }
 - (void)otherMouseUp:(NSEvent*)e { [self pointer:e kind:RDA_INPUT_MOUSE_UP]; }
 
-// The wire carries whole lines (wheel notches), y > 0 up. A trackpad gives
-// points; about 10 points make a line. Fractions are carried over.
+static uint32_t GesturePhase(NSEventPhase p) {
+  switch (p) {
+    case NSEventPhaseBegan: return RDA_GESTURE_BEGAN;
+    case NSEventPhaseChanged: return RDA_GESTURE_CHANGED;
+    case NSEventPhaseEnded: return RDA_GESTURE_ENDED;
+    case NSEventPhaseCancelled: return RDA_GESTURE_CANCELLED;
+    case NSEventPhaseMayBegin: return RDA_GESTURE_MAY_BEGIN;
+    default: return 0;
+  }
+}
+
+// A trackpad's scrolling goes over as it is (7.5.0): points, where in the
+// movement it is, and the momentum it goes on with, so the page over there
+// moves as one here does, and two fingers sideways turn its pages. NO: the
+// server does not take it (older than 7.5.0).
+- (BOOL)preciseScroll:(NSEvent*)e {
+  rda_input_event ev = Event(RDA_INPUT_PRECISE_SCROLL);
+  const uint32_t fingers = GesturePhase(e.phase), momentum = GesturePhase(e.momentumPhase);
+  if (fingers == RDA_GESTURE_BEGAN || fingers == RDA_GESTURE_MAY_BEGIN) _lines = NO;  // try again with each gesture
+  if (_lines) return NO;
+  const BOOL changed = fingers == RDA_GESTURE_CHANGED || momentum == RDA_GESTURE_CHANGED;
+  // One that began in the picture goes on to its end wherever the pointer is.
+  const BOOL goesOn = _scrolling && (momentum != 0 || (fingers != 0 && fingers != RDA_GESTURE_BEGAN &&
+                                                       fingers != RDA_GESTURE_MAY_BEGIN));
+  if ((fingers || momentum) && !goesOn && fingers != RDA_GESTURE_BEGAN && fingers != RDA_GESTURE_MAY_BEGIN) return YES;
+  const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:goesOn]) return YES;
+  if (!goesOn && (fingers || momentum)) _pointsX = _pointsY = 0;
+  _pointsX += -e.scrollingDeltaX;  // AppKit: x > 0 is left
+  _pointsY += e.scrollingDeltaY;
+  ev.delta_x = static_cast<int32_t>(std::trunc(_pointsX));
+  ev.delta_y = static_cast<int32_t>(std::trunc(_pointsY));
+  ev.code = RDA_SCROLL_CODE(fingers, momentum);
+  ev.modifiers = Modifiers(e.modifierFlags);
+  // (The momentum may follow the end of the fingers' part: only its own end ends it all.)
+  _scrolling = (fingers || momentum) && fingers != RDA_GESTURE_CANCELLED && momentum != RDA_GESTURE_ENDED;
+  if (ev.delta_x == 0 && ev.delta_y == 0 && (changed || (!fingers && !momentum))) return YES;
+  if (![self.owner sendGesture:ev]) {
+    _lines = YES;
+    _scrolling = NO;
+    return NO;
+  }
+  _pointsX -= ev.delta_x;
+  _pointsY -= ev.delta_y;
+  return YES;
+}
+
+// A wheel, and any scrolling to an older server: whole lines (wheel
+// notches), y > 0 up. A trackpad gives points; about 10 points make a line.
+// Fractions are carried over.
 - (void)scrollWheel:(NSEvent*)e {
+  if (e.hasPreciseScrollingDeltas && [self preciseScroll:e]) return;
   rda_input_event ev = Event(RDA_INPUT_SCROLL);
   const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
   if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:NO]) return;
@@ -175,30 +237,57 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
   [self.owner send:ev];
 }
 
-// A pinch goes over as the trackpad gives it: how much the scale changes
-// with each event (what rounding leaves is carried over), and where in the
-// pinch it is. One that began in the picture goes on to its end.
-- (void)magnifyWithEvent:(NSEvent*)e {
-  rda_input_event ev = Event(RDA_INPUT_MAGNIFY);
-  switch (e.phase) {
-    case NSEventPhaseBegan: ev.code = RDA_GESTURE_BEGAN; break;
-    case NSEventPhaseChanged: ev.code = RDA_GESTURE_CHANGED; break;
-    case NSEventPhaseEnded: ev.code = RDA_GESTURE_ENDED; break;
-    case NSEventPhaseCancelled: ev.code = RDA_GESTURE_CANCELLED; break;
-    default: return;
-  }
+// A pinch or a turn goes over as the trackpad gives it: how much changes with
+// each event (what rounding leaves is carried over), and where in the gesture
+// it is. One that began in the picture goes on to its end.
+- (void)gesture:(NSEvent*)e kind:(rda_input_kind)kind amount:(double)amount {
+  rda_input_event ev = Event(kind);
+  ev.code = GesturePhase(e.phase);
+  if (ev.code == 0 || ev.code == RDA_GESTURE_MAY_BEGIN) return;
   const BOOL begins = ev.code == RDA_GESTURE_BEGAN;
-  if (!begins && !_pinching) return;
+  if (!begins && !_gesturing) return;
   const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
   if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:!begins]) return;
-  if (begins) _pinch = 0;
-  _pinching = begins || ev.code == RDA_GESTURE_CHANGED;
-  _pinch += e.magnification * RDA_MAGNIFY_ONE;
-  ev.delta_y = static_cast<int32_t>(std::trunc(_pinch));
-  _pinch -= ev.delta_y;
+  if (begins) _gestured = 0;
+  _gesturing = begins || ev.code == RDA_GESTURE_CHANGED;
+  _gestured += amount;
+  ev.delta_y = static_cast<int32_t>(std::trunc(_gestured));
+  _gestured -= ev.delta_y;
   if (ev.code == RDA_GESTURE_CHANGED && ev.delta_y == 0) return;
   ev.modifiers = Modifiers(e.modifierFlags);
   [self.owner send:ev];
+}
+
+- (void)magnifyWithEvent:(NSEvent*)e {
+  [self gesture:e kind:RDA_INPUT_MAGNIFY amount:e.magnification * RDA_MAGNIFY_ONE];
+}
+
+- (void)rotateWithEvent:(NSEvent*)e {
+  [self gesture:e kind:RDA_INPUT_ROTATE amount:static_cast<double>(e.rotation) * RDA_ROTATE_ONE];
+}
+
+// A double tap with two fingers: zoom to what is under the pointer.
+- (void)smartMagnifyWithEvent:(NSEvent*)e {
+  rda_input_event ev = Event(RDA_INPUT_SMART_MAGNIFY);
+  const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:NO]) return;
+  ev.modifiers = Modifiers(e.modifierFlags);
+  [self.owner send:ev];
+}
+
+// A tap with three fingers, or a firm press: look up what is under the
+// pointer. Over there it is macOS's shortcut for the same, ⌃⌘D.
+- (void)quickLookWithEvent:(NSEvent*)e {
+  rda_input_event ev = Event(RDA_INPUT_MOUSE_MOVE);
+  const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:NO]) return;
+  [self.owner send:ev];  // where the pointer is
+  for (rda_input_kind kind : {RDA_INPUT_KEY_DOWN, RDA_INPUT_KEY_UP}) {
+    rda_input_event key = Event(kind);
+    key.code = rda_keycode_from_mac(kVK_ANSI_D);
+    key.modifiers = RDA_MOD_CTRL | RDA_MOD_META;
+    [self.owner send:key];
+  }
 }
 
 // ---- NSTextInputClient: this Mac's input method (docs/ime.md) ----
@@ -251,7 +340,9 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   CGImageRef _cursorImage;  // owned, main thread
   NSCursor* _nsCursor;
   int32_t _cursorX, _cursorY, _cursorVisible;
-  int32_t _cursorW, _cursorH, _hotX, _hotY;
+  // The pointer's picture, in the stream's pixels. On a 1x desktop its image
+  // is twice as fine (rda_viewer_config.sharp_cursor), so halves occur.
+  double _cursorW, _cursorH, _hotX, _hotY;
   int32_t _streamW, _streamH;  // main thread
   id _keyMonitor;
   std::string _sentInputSource;  // id last sent to the server; main thread
@@ -494,8 +585,14 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   return _window.screen ?: NSScreen.mainScreen;
 }
 
-- (void)sendExtra:(NSUInteger)index event:(const rda_input_event&)ev {
-  if (_session) _session->SendExtraInput(index, ev);
+- (rda_status)sendExtra:(NSUInteger)index event:(const rda_input_event&)ev {
+  return _session ? _session->SendExtraInput(index, ev) : RDA_ERR_CLOSED;
+}
+
+- (BOOL)takesSystemShortcuts {
+  if (gObserveOnly) return NO;
+  if (_extraIndex >= 0) return _extraLive;  // (its window is there in full screen only)
+  return _session && (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
 }
 
 - (void)extraConnected {
@@ -581,6 +678,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
       c.on_stream_info = &OnStreamInfo;
       c.on_frame = &OnFrame;
       c.on_cursor = &OnCursor;
+      c.sharp_cursor = 1;
       std::string error;
       const bool ok = session->ConnectExtra(i, c, &error);
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -924,6 +1022,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   if (_session) [self endSession];  // never two at once: monitors and observers are per session
   [self hideStatus];
   _session = std::move(session);
+  [_view newSession];
   _viewer = _session->viewer();
   _desktopWanted = _session->session().desktop;
   _desktopBuilt = _desktopWanted.has_value();
@@ -1141,7 +1240,10 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [self desktopNeedsUpdate];
   [self checkDisplays];
   CATextLayer* hint = [CATextLayer layer];
-  hint.string = @"按 ⌃⌥⌘F 退出全屏";
+  const bool grab = GrabShortcutsWorks() && !gObserveOnly;
+  hint.string = grab                ? @"⌘Tab、⌘空格等也发给对方 · 按 ⌃⌥⌘F 退出全屏"
+                : GrabShortcuts() ? @"按 ⌃⌥⌘F 退出全屏 · 系统快捷键还没有辅助功能权限"
+                                  : @"按 ⌃⌥⌘F 退出全屏";
   hint.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
   hint.fontSize = 15;
   hint.alignmentMode = kCAAlignmentCenter;
@@ -1149,7 +1251,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   hint.backgroundColor = [NSColor colorWithWhite:0 alpha:0.7].CGColor;
   hint.cornerRadius = 8;
   hint.contentsScale = _window.backingScaleFactor;
-  const CGSize size = CGSizeMake(300, 34);
+  const CGSize size = CGSizeMake(GrabShortcuts() ? 460 : 300, 34);
   const CGRect b = _layer.bounds;
   hint.frame = CGRectMake((b.size.width - size.width) / 2, b.size.height - size.height - 40, size.width, size.height);
   hint.zPosition = 10;
@@ -2000,19 +2102,24 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
 }
 
 - (void)send:(const rda_input_event&)ev {
-  if (gObserveOnly && !_releasing) return;  // observing: the server gets no input
+  [self sendGesture:ev];
+}
+
+- (BOOL)sendGesture:(const rda_input_event&)ev {
+  if (gObserveOnly && !_releasing) return YES;  // observing: the server gets no input
   // Someone points or types here: whatever macOS says of the window, it is seen.
   if (_picturePaused && !_releasing) {
     _screensOff = NO;
     [self setPicturePaused:NO];
   }
-  if (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_MOUSE_DOWN || ev.kind == RDA_INPUT_SCROLL) {
+  if (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_MOUSE_DOWN || ev.kind == RDA_INPUT_SCROLL ||
+      ev.kind == RDA_INPUT_PRECISE_SCROLL) {
     // Only on a still screen (no picture for 150 ms): otherwise the next
     // picture may be one that was on its way anyway.
     const uint64_t now = rda_now_us();
     if (_inputPendingUs.load() == 0 && now - _lastFrameUs.load() > 150'000) _inputPendingUs = now;
   }
-  if (_extraIndex >= 0 ? !_extraLive : !_viewer) return;
+  if (_extraIndex >= 0 ? !_extraLive : !_viewer) return YES;
   switch (ev.kind) {
     case RDA_INPUT_MOUSE_DOWN: _heldButtons.insert(ev.code); break;
     case RDA_INPUT_MOUSE_UP: _heldButtons.erase(ev.code); break;
@@ -2030,12 +2137,13 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
     // in order with the input method's text (docs/ime.md).
     [_parent send:ev];
   } else if (_extraIndex >= 0) {
-    [_parent sendExtra:static_cast<NSUInteger>(_extraIndex) event:ev];
+    return [_parent sendExtra:static_cast<NSUInteger>(_extraIndex) event:ev] != RDA_ERR_UNSUPPORTED;
   } else if (_imeCapture && (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_KEY_UP)) {
     _imeCaptured.push_back(ev);  // goes over with the key's number (imeKey:from:)
   } else {
-    _session->SendInput(ev);
+    return _session->SendInput(ev) != RDA_ERR_UNSUPPORTED;
   }
+  return YES;
 }
 
 - (void)key:(NSEvent*)e {
@@ -2201,8 +2309,9 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   CGImageRef image = nullptr;
   if (c->image_changed && c->image) image = [RemoteWindowController makeCursorImage:c->image];
   const int32_t x = c->x, y = c->y, visible = c->visible;
-  const int32_t iw = c->image ? c->image->width : -1, ih = c->image ? c->image->height : -1;
-  const int32_t hx = c->image ? c->image->hotspot_x : 0, hy = c->image ? c->image->hotspot_y : 0;
+  const double scale = std::max(1, c->image_scale);
+  const double iw = c->image ? c->image->width / scale : -1, ih = c->image ? c->image->height / scale : -1;
+  const double hx = c->image ? c->image->hotspot_x / scale : 0, hy = c->image ? c->image->hotspot_y / scale : 0;
   __weak RemoteWindowController* weakSelf = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     RemoteWindowController* me = weakSelf;
@@ -2232,10 +2341,10 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
                y:(int32_t)y
          visible:(int32_t)visible
            image:(CGImageRef)image
-           width:(int32_t)iw
-          height:(int32_t)ih
-            hotX:(int32_t)hx
-            hotY:(int32_t)hy {
+           width:(double)iw
+          height:(double)ih
+            hotX:(double)hx
+            hotY:(double)hy {
   _cursorX = x;
   _cursorY = y;
   _cursorVisible = visible;
