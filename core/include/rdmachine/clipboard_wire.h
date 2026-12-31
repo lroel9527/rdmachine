@@ -8,6 +8,11 @@
 // Version 5: announcement ids are unique (random, not counted per session),
 // so a paste of files goes on across new copies and reconnects; fetches may
 // go on from where an earlier one stopped.
+// Version 6: a hello says which copy announced in an earlier session is still
+// on the clipboard ("current"); an announcement is confirmed (an ack with its
+// id and 0 bytes); a copy of many files is announced by their
+// number and listed when somebody pastes; announcements and lists may come
+// packed (Zstandard).
 //   hello    (both ways, first)  {"version":3}
 //   announce (copying side)      something was copied: its formats, nothing else
 //   request  (pasting side)      an application is pasting: send this format
@@ -41,14 +46,17 @@ constexpr uint32_t kClipboardAckMessageType = 0x10008;
 constexpr uint32_t kClipboardCancelMessageType = 0x10009;
 constexpr uint32_t kClipboardAnnounceMessageType = 0x1000A;
 constexpr uint32_t kClipboardRequestMessageType = 0x1000B;
+constexpr uint32_t kClipboardPackedMessageType = 0x10017;  // an announcement or a list, compressed
 
-constexpr int kClipboardVersion = 5;
+constexpr int kClipboardVersion = 6;
 // The first version that fetches at paste time (announce, request, ...).
 constexpr int kClipboardPromiseVersion = 3;
 // The first version with files.
 constexpr int kClipboardFilesVersion = 4;
 // The first version whose announcement ids are unique across sessions.
 constexpr int kClipboardUniqueCopyVersion = 5;
+// The first version that says "current", counts files and packs.
+constexpr int kClipboardCurrentVersion = 6;
 
 // Formats, as MIME types (the same names on every system).
 inline constexpr std::string_view kMimeText = "text/plain";  // UTF-8
@@ -58,6 +66,12 @@ inline constexpr std::string_view kMimePng = "image/png";
 
 struct ClipboardHello {
   int version = kClipboardVersion;
+  // The last copy announced to this peer in an earlier session: `current` when
+  // it is still what is on the clipboard (a paste of it works again), `gone`
+  // when something else has been copied since. Neither when this side cannot
+  // say: there was none, or its program has been started anew.
+  uint64_t current = 0;
+  uint64_t gone = 0;
 
   bool operator==(const ClipboardHello&) const = default;
 };
@@ -72,11 +86,25 @@ struct ClipboardAnnounce {
   uint64_t id = 0;  // the copying side's (version 5: random, unique; earlier: counted)
   std::vector<std::string> formats;
   std::vector<FileEntry> files;
+  // How many files were copied, when `files` does not list them ("count"):
+  // up to kMaxCopiedFiles they are listed on request, more are not offered.
+  uint64_t file_count = 0;
 
   bool operator==(const ClipboardAnnounce&) const = default;
 };
 std::string EncodeClipboardAnnounce(const ClipboardAnnounce& a);
 std::optional<ClipboardAnnounce> DecodeClipboardAnnounce(std::string_view payload);
+
+// packed: the type of the message inside (4 bytes, little endian), then its
+// payload as one Zstandard frame that records its size. Empty when it is over
+// kMaxUnpackedBytes, which the other side would not take.
+constexpr size_t kMaxUnpackedBytes = 64u << 20;
+std::string PackClipboardMessage(uint32_t type, std::string_view payload);
+struct UnpackedMessage {
+  uint32_t type = 0;
+  std::string payload;
+};
+std::optional<UnpackedMessage> UnpackClipboardMessage(std::string_view payload);
 
 // request: {"announce":3,"id":1,"format":"text/plain"}
 struct ClipboardRequest {

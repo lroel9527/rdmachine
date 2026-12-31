@@ -24,7 +24,6 @@ uint64_t g_now_us = 1'000'000;
 
 ClipboardSync::Options Fast(ClipboardSync::Options o = {}) {
   o.hello_wait_ms = 0;
-  o.pacer.start_bps = 1e12;  // no pacing in the hand-driven tests
   return o;
 }
 
@@ -152,7 +151,7 @@ TEST(ClipboardSync, HelloGoesFirst) {
   EXPECT_EQ(s.sent[0].type, kClipboardHelloMessageType);
   auto h = DecodeClipboardHello(s.sent[0].payload);
   ASSERT_TRUE(h);
-  EXPECT_EQ(h->version, 5);
+  EXPECT_EQ(h->version, 6);
 }
 
 TEST(ClipboardSync, ACopyIsOnlyAnnouncedNotSent) {
@@ -210,8 +209,8 @@ TEST(ClipboardSync, NothingCopiedBeforeConnectingIsAnnounced) {
   EXPECT_FALSE(b.clipboard->promise());
 }
 
-// The session moves to another agent, which gets a sync of its own that goes
-// on where the last one left off.
+// The session moves to another agent: a new sync here, which goes on where the
+// last one left off. (Drops are in test_paste.cpp.)
 TEST(ClipboardSync, TheNextPeerHearsOfWhatNobodyWasToldOf) {
   auto here = std::make_shared<FakeClipboard>();
   Side login_window(Fast(), here);  // where nobody says hello
@@ -220,9 +219,7 @@ TEST(ClipboardSync, TheNextPeerHearsOfWhatNobodyWasToldOf) {
   for (int i = 0; i < 3; ++i) login_window.sync.PollOnce();
   EXPECT_EQ(login_window.LoggedCount(), 0u);
   login_window.sync.Stop();
-  ClipboardSync::Options o = Fast();
-  o.go_on_from = login_window.sync.position();
-  Side a(o, here), b(Server());
+  Side a(Fast(), here), b(Server());
   a.sync.Begin();
   b.sync.Begin();
   Exchange(a, b);
@@ -236,17 +233,15 @@ TEST(ClipboardSync, TheNextPeerHearsOfACopyMadeInBetween) {
   first.sync.Begin();
   first.sync.PollOnce();
   first.sync.Stop();
-  ClipboardSync::Options o = Fast();
-  o.go_on_from = first.sync.position();
   {
-    Side a(o, here), b(Server());
+    Side a(Fast(), here), b(Server());
     a.sync.Begin();
     b.sync.Begin();
     Exchange(a, b);
     EXPECT_FALSE(b.clipboard->promise());  // not that
   }
   here->Copy("copied while it moved");
-  Side a(o, here), b(Server());
+  Side a(Fast(), here), b(Server());
   a.sync.Begin();
   b.sync.Begin();
   Exchange(a, b);
@@ -257,7 +252,6 @@ TEST(ClipboardSync, TheNextPeerIsNotToldWhatTheLastOneKnew) {
   // Its clipboard may hold something newer by now that this side never heard
   // of (a password, say, which is not announced).
   auto here = std::make_shared<FakeClipboard>();
-  ClipboardSync::Position left;
   {
     Side a(Fast(), here), b(Server());
     a.sync.Begin();
@@ -266,13 +260,9 @@ TEST(ClipboardSync, TheNextPeerIsNotToldWhatTheLastOneKnew) {
     here->Copy("told");
     Exchange(a, b);
     ASSERT_TRUE(b.clipboard->promise());
-    a.sync.Stop();
-    left = a.sync.position();
   }
-  ClipboardSync::Options o = Fast();
-  o.go_on_from = left;
   {
-    Side a(o, here), b(Server());
+    Side a(Fast(), here), b(Server());
     a.sync.Begin();
     b.sync.Begin();
     Exchange(a, b);
@@ -281,10 +271,8 @@ TEST(ClipboardSync, TheNextPeerIsNotToldWhatTheLastOneKnew) {
     b.clipboard->Copy("from over there");
     Exchange(a, b);
     ASSERT_TRUE(here->promise());
-    a.sync.Stop();
-    o.go_on_from = a.sync.position();
   }
-  Side a(o, here), b(Server());
+  Side a(Fast(), here), b(Server());
   a.sync.Begin();
   b.sync.Begin();
   Exchange(a, b);
@@ -617,14 +605,6 @@ TEST(ClipboardSync, OtherMessagesAreNotTaken) {
 
 // ---- large pastes ---------------------------------------------------------
 
-// A copying side paced as on a real link (8 Mbps to start), on the test clock.
-ClipboardSync::Options Paced() {
-  ClipboardSync::Options o = Fast();
-  o.pacer = TransferPacer::Options{};
-  o.clock = [] { return g_now_us; };
-  return o;
-}
-
 TEST(ClipboardSync, CopiedFilesGoOnlyAsTheirNames) {
   // The in-memory clipboard stands for what macOS reads after a Finder copy:
   // the names as text, nothing else.
@@ -638,7 +618,7 @@ TEST(ClipboardSync, CopiedFilesGoOnlyAsTheirNames) {
 }
 
 TEST(ClipboardSync, ANewerCopyStopsAPasteOnItsWay) {
-  Side a(Paced()), b;
+  Side a, b;
   a.sync.Begin();
   b.sync.Begin();
   ClipboardContent c;
@@ -728,8 +708,8 @@ TEST(ClipboardSync, AVersion2FileRequestGetsNothing) {
   EXPECT_EQ(a.DataBytes(), 0u);
 }
 
-TEST(ClipboardSync, ThreadedWithPacing) {
-  // Real threads and the real pacer: a 3 MB image arrives intact when pasted.
+TEST(ClipboardSync, ThreadedLargePaste) {
+  // Real threads: a 3 MB image arrives intact when pasted.
   auto ca = std::make_shared<FakeClipboard>(), cb = std::make_shared<FakeClipboard>();
   ClipboardSync::Options o;
   o.poll_ms = 10;

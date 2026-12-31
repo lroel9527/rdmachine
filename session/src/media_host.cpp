@@ -1029,7 +1029,7 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
       so.file_target = options_.file_target;
       so.file_staging_dir = options_.file_staging_dir;
     }
-    // Files the client pastes go below the picture (rdaccel's bulk channel).
+    // What the client pastes goes below the picture (rdaccel's bulk channel), but for short text.
     so.send_bulk = [this](uint32_t type, std::string_view payload) {
       rda_host* h = clipboard_host_.load();
       return h && rda_host_send_bulk_message(h, type, reinterpret_cast<const uint8_t*>(payload.data()),
@@ -1038,15 +1038,6 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
     so.bulk_queued = [this]() -> int64_t {
       rda_host* h = clipboard_host_.load();
       return h ? rda_host_bulk_queued_bytes(h) : -1;
-    };
-    // A large paste yields to the picture: it slows down when frames are
-    // skipped for congestion.
-    so.congestion_events = [this]() -> uint64_t {
-      rda_host* h = clipboard_host_.load();
-      if (!h) return 0;
-      rda_host_stats st{};
-      st.struct_size = sizeof st;
-      return rda_host_get_stats(h, &st) == RDA_OK ? st.frames_dropped_congestion : 0;
     };
     clipboard_ = std::make_unique<ClipboardSync>(
         options_.clipboard,

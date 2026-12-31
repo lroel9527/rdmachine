@@ -29,7 +29,9 @@ using nlohmann::json;
 
 // Data messages, as the clipboard's.
 constexpr size_t kChunk = 128 * 1024;
-constexpr uint64_t kCongestionEveryUs = 50'000;
+// Sent and not acknowledged, over all streams: half of what the other side
+// queues before its thread takes it (clipboard_sync.cpp, kMaxQueuedBytes).
+constexpr uint64_t kMaxUnacked = 32ull << 20;
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 // Often enough for a progress bar to move smoothly on a slow link.
 constexpr uint64_t kProgressEveryBytes = 256 * 1024;
@@ -305,7 +307,9 @@ std::optional<FileList> DecodeFileList(std::string_view payload) {
   if (Get(j, "error", &l.error)) return l;
   auto it = j.find("entries");
   if (it == j.end()) return std::nullopt;
-  auto entries = DecodeFileEntries(it->dump(), false, kMaxListedEntries);
+  // An item's tree begins with the item itself (""); the items of a copy are names.
+  const bool tree = it->is_array() && !it->empty() && (*it)[0].is_object() && (*it)[0].value("p", "x").empty();
+  auto entries = DecodeFileEntries(it->dump(), !tree, tree ? kMaxListedEntries : kMaxCopiedFiles);
   if (!entries || entries->empty()) return std::nullopt;
   l.entries = std::move(*entries);
   return l;
@@ -516,20 +520,38 @@ namespace {
 // earlier copy (a paste under way, or one that goes on after a reconnect)
 // is still answered.
 struct OfferBook {
+  struct Offer {
+    uint64_t announce;
+    std::vector<std::string> paths;
+    std::string list;  // the encoded entries, when the announcement only gave their number
+  };
   std::mutex mu;
-  std::deque<std::pair<uint64_t, std::vector<std::string>>> copies;  // newest last
+  std::deque<Offer> copies;  // newest last
 
-  void Add(uint64_t announce, std::vector<std::string> paths) {
+  void Add(Offer o) {
     std::lock_guard lock(mu);
-    copies.emplace_back(announce, std::move(paths));
+    // Two sessions may announce the same copy, each in the way its peer takes: one entry.
+    auto same = std::find_if(copies.begin(), copies.end(), [&](const Offer& c) { return c.announce == o.announce; });
+    if (same != copies.end()) {
+      if (o.list.empty()) o.list = std::move(same->list);
+      copies.erase(same);
+    }
+    copies.push_back(std::move(o));
     while (copies.size() > FileTransfer::kKeptCopies) copies.pop_front();
   }
   std::optional<std::string> Path(uint64_t announce, uint32_t item) {
     std::lock_guard lock(mu);
-    for (const auto& [a, paths] : copies) {
-      if (a == announce) return item < paths.size() ? std::optional(paths[item]) : std::nullopt;
+    for (const auto& c : copies) {
+      if (c.announce == announce) return item < c.paths.size() ? std::optional(c.paths[item]) : std::nullopt;
     }
     return std::nullopt;
+  }
+  std::string List(uint64_t announce) {
+    std::lock_guard lock(mu);
+    for (const auto& c : copies) {
+      if (c.announce == announce) return c.list;
+    }
+    return {};
   }
 };
 
@@ -577,8 +599,8 @@ void RemoveStagedCopy(const std::string& staging_dir, uint64_t announce) {
   if (!staging_dir.empty()) RemoveTree(staging_dir + "/" + std::to_string(announce));
 }
 
+// One item as a stream, read as it is sent.
 struct FileTransfer::OutStream {
-  uint64_t id = 0;
   std::string root;
   std::vector<FileEntry> entries;
   size_t index = 0;
@@ -590,51 +612,9 @@ struct FileTransfer::OutStream {
   uint64_t file_left = 0;
   std::string pending;  // a header not sent yet
   bool end_queued = false;
-  uint64_t sent = 0, acked = 0;
-  bool all_sent = false;
-  // What went on the wire (compressed pieces count as sent): the pacer's
-  // bytes. wire_acked follows acks through the marks.
-  uint64_t wire_sent = 0, wire_acked = 0;
-  struct Mark {
-    uint64_t sent, wire, at;
-  };
-  std::deque<Mark> marks;
-  TransferPacer pacer;
-  // zdata (the fetch said the pasting side decodes it).
-  ZSTD_CCtx* zstd = nullptr;
-  std::string zbuf;
-  int zstd_misses = 0, zstd_skip = 0;
-  uint64_t congestion_seen = 0;
-  uint64_t congestion_checked_us = 0;
-  uint64_t reported_us = 0;
 
-  explicit OutStream(const TransferPacer::Options& o) : pacer(o) {}
   ~OutStream() {
     if (fd >= 0) close(fd);
-    ZSTD_freeCCtx(zstd);
-  }
-
-  // The message for a piece of the stream: zdata when that is worth it,
-  // otherwise data.
-  std::string Pack(const std::string& chunk, uint32_t* type) {
-    *type = kFileDataMessageType;
-    if (!zstd) return EncodeClipboardData({id, sent}, chunk);
-    if (zstd_skip > 0) {
-      --zstd_skip;
-      return EncodeClipboardData({id, sent}, chunk);
-    }
-    zbuf.resize(ZSTD_compressBound(chunk.size()));
-    const size_t n = ZSTD_compressCCtx(zstd, zbuf.data(), zbuf.size(), chunk.data(), chunk.size(), kZstdLevel);
-    if (ZSTD_isError(n) || n > chunk.size() - (chunk.size() >> kZstdMinSavingShift)) {
-      if (++zstd_misses >= kZstdMissesBeforeSkip) {
-        zstd_misses = 0;
-        zstd_skip = kZstdSkip;
-      }
-      return EncodeClipboardData({id, sent}, chunk);
-    }
-    zstd_misses = 0;
-    *type = kFileZDataMessageType;
-    return EncodeClipboardData({id, sent}, std::string_view(zbuf.data(), n));
   }
 
   // Goes on from `from` if it is still what the pasting side has.
@@ -721,6 +701,15 @@ struct FileTransfer::OutStream {
   }
 };
 
+struct FileTransfer::Sending {
+  FileFetch fetch;
+  SendState state = SendState::kQueued;
+  std::string root;
+  std::unique_ptr<OutStream> stream;  // kSending
+  uint64_t sent = 0, acked = 0;       // of the stream
+  uint64_t wire = 0;                  // what went on the wire for it (compressed pieces are smaller)
+};
+
 struct FileTransfer::InStream : FileStreamParser::Handler {
   uint64_t id = 0;
   uint64_t key = 0;
@@ -734,6 +723,7 @@ struct FileTransfer::InStream : FileStreamParser::Handler {
   FileEntry current;
   std::string current_path;
   uint64_t current_bytes = 0, reported = 0;
+  std::optional<FileResumePoint> from;  // where this fetch began, if not at the start
   std::vector<std::pair<std::string, FileEntry>> dirs;  // modes and times set at the end
 
   ~InStream() override {
@@ -742,7 +732,7 @@ struct FileTransfer::InStream : FileStreamParser::Handler {
 
   // Where a fetch of the same item goes on from, if this one stops now.
   std::optional<FileResumePoint> ResumePoint() const {
-    if (!has_current) return std::nullopt;
+    if (!has_current) return from;  // nothing came: what was here before still is
     FileResumePoint p;
     p.path = current.path;
     if (current.kind == FileKind::kFile) {
@@ -768,6 +758,13 @@ struct FileTransfer::InStream : FileStreamParser::Handler {
         unlink(current_path.c_str());
         return symlink(e.link.c_str(), current_path.c_str()) == 0;
       case FileKind::kFile:
+        if (e.offset > 0 && e.offset == e.size) {
+          // All of it came before the cut. It stays as it is, also if the peer's
+          // has changed since (cut to a new size it would be neither).
+          struct stat st;
+          current_bytes = reported = e.size;
+          return stat(current_path.c_str(), &st) == 0;
+        }
         if (e.offset > 0) {
           // Going on: the first e.offset bytes are here from before.
           fd = open(current_path.c_str(), O_WRONLY | O_CLOEXEC);
@@ -803,6 +800,7 @@ struct FileTransfer::InStream : FileStreamParser::Handler {
   }
 
   bool OnEntryEnd() override {
+    const bool written = fd >= 0;
     if (fd >= 0) {
       const int f = fd;
       fd = -1;
@@ -810,7 +808,7 @@ struct FileTransfer::InStream : FileStreamParser::Handler {
     }
     if (current.kind == FileKind::kDir) {
       dirs.emplace_back(current_path, current);
-    } else if (current.kind == FileKind::kFile) {
+    } else if (current.kind == FileKind::kFile && written) {
       chmod(current_path.c_str(), (current.mode & 07777) | 0600);
       WriteXattrs(current_path, current.xattrs);
       struct timeval tv[2] = {{static_cast<time_t>(current.mtime), 0}, {static_cast<time_t>(current.mtime), 0}};
@@ -838,31 +836,31 @@ FileTransfer::FileTransfer(SendFn send, Options options) : send_(std::move(send)
   // mixed with this session's own number, so they meet neither a newer
   // peer's (below 2^53) nor another session's.
   salt_ = NewCopyId() | (1ull << 63);
-  if (options_.target) options_.target->SetRequester(this);
 }
 
 FileTransfer::~FileTransfer() {
   Stop();
   ZSTD_freeDCtx(zstd_in_);
+  ZSTD_freeCCtx(zstd_out_);
+}
+
+void FileTransfer::Connected() {
+  if (connected_ || !options_.target) return;
+  connected_ = true;
+  options_.target->SetRequester(this);
 }
 
 void FileTransfer::Stop() {
-  // Fetches under way: what arrived stays in the staging folder, and the
-  // target asks the next session for the rest.
+  // Fetches under way: what arrived stays in the staging folder with where to
+  // go on, and the target gives them to the next session.
   for (auto& [id, in] : ins_) {
     if (auto p = in->ResumePoint()) Resumes().Put(in->key, in->item, std::move(*p));
   }
   ins_.clear();
-  fetching_.clear();
-  if (options_.target) {
-    options_.target->DropRequester(this);
-    for (const auto& [id, list] : lists_) options_.target->OnList(list.first, list.second, {}, "not connected");
-    if (published_) options_.target->Withdraw(peer_key_);
-  }
   lists_.clear();
-  published_ = false;
-  out_.reset();
-  fetches_.clear();
+  if (connected_) options_.target->DropRequester(this);
+  connected_ = false;
+  sending_.clear();
   peer_key_ = 0;
 }
 
@@ -877,7 +875,6 @@ std::vector<FileEntry> FileTransfer::Describe(const std::vector<std::string>& lo
   std::vector<FileEntry> out;
   kept->clear();
   for (const auto& p : local_paths) {
-    if (out.size() >= kMaxAnnouncedFiles) break;
     std::string name = p;
     while (name.size() > 1 && name.back() == '/') name.pop_back();
     const size_t slash = name.rfind('/');
@@ -893,15 +890,22 @@ std::vector<FileEntry> FileTransfer::Describe(const std::vector<std::string>& lo
 
 // ---- copying side ------------------------------------------------------------
 
-void FileTransfer::SetOffered(uint64_t announce, std::vector<std::string> local_paths) {
+void FileTransfer::SetOffered(uint64_t announce, std::vector<std::string> local_paths, std::string list) {
   // What is being sent of earlier copies goes on: the other side may be
   // pasting them.
-  if (!local_paths.empty()) Offers().Add(announce, std::move(local_paths));
+  if (!local_paths.empty()) Offers().Add({announce, std::move(local_paths), std::move(list)});
 }
 
 void FileTransfer::HandleListRequest(const std::string& payload) {
   auto r = DecodeFileListRequest(payload);
   if (!r) return;
+  if (r->item == kAllItems) {
+    const std::string list = Offers().List(r->announce);
+    std::string answer = json{{"request", r->id}, {"error", "gone"}}.dump();
+    if (!list.empty()) answer = "{\"request\":" + std::to_string(r->id) + ",\"entries\":" + list + "}";
+    SendList(answer);
+    return;
+  }
   FileList l;
   l.request = r->id;
   const auto path = Offers().Path(r->announce, r->item);
@@ -911,201 +915,151 @@ void FileTransfer::HandleListRequest(const std::string& payload) {
     Log(l.error);
     l.entries.clear();
   }
-  send_(kFileListMessageType, EncodeFileList(l));
+  // (No answer at all would leave Finder waiting.)
+  if (!SendList(EncodeFileList(l))) SendList(EncodeFileList({r->id, {}, "the list is too long"}));
 }
 
 void FileTransfer::HandleFetch(const std::string& payload) {
-  auto f = DecodeFileFetch(payload);
-  if (!f) return;
-  fetches_.push_back(*f);
-  StartNextStream();
-}
-
-void FileTransfer::StartNextStream() {
-  while (!out_ && !fetches_.empty()) {
-    const FileFetch f = fetches_.front();
-    fetches_.pop_front();
-    const auto path = Offers().Path(f.announce, f.item);
-    if (!path) {
-      send_(kFileCancelMessageType, EncodeClipboardCancel({f.id, true, "gone"}));
-      continue;
-    }
-    auto out = std::make_unique<OutStream>(options_.pacer);
-    out->id = f.id;
-    out->root = *path;
-    std::string error;
-    if (!WalkLocalTree(out->root, kMaxListedEntries, &out->entries, &error)) {
-      Log(error);
-      send_(kFileCancelMessageType, EncodeClipboardCancel({f.id, true, "error"}));
-      continue;
-    }
-    if (f.from) out->ResumeFrom(*f.from);
-    if (f.zstd) out->zstd = ZSTD_createCCtx();
-    if (out->resume_index > 0 || out->resume_offset > 0) {
-      Log("sending " + out->root + ", going on from " + (f.from->path.empty() ? "the start" : f.from->path) + " at " +
-          std::to_string(out->resume_offset));
-    } else {
-      Log("sending " + out->root);
-    }
-    out_ = std::move(out);
+  if (auto f = DecodeFileFetch(payload)) {
+    sending_.emplace_back();
+    sending_.back().fetch = *f;
   }
 }
 
-bool FileTransfer::SendData(uint32_t type, std::string_view payload) {
+bool FileTransfer::Open(Sending& s) {
+  auto refuse = [&](const char* why) {
+    send_(kFileCancelMessageType, EncodeClipboardCancel({s.fetch.id, true, why}));
+    return false;
+  };
+  const auto path = Offers().Path(s.fetch.announce, s.fetch.item);
+  if (!path) return refuse("gone");
+  auto out = std::make_unique<OutStream>();
+  out->root = s.root = *path;
+  std::string error;
+  if (!WalkLocalTree(out->root, kMaxListedEntries, &out->entries, &error)) {
+    Log(error);
+    return refuse("error");
+  }
+  if (s.fetch.from) out->ResumeFrom(*s.fetch.from);
+  if (out->resume_index > 0 || out->resume_offset > 0) {
+    Log("sending " + s.root + ", going on from " + (s.fetch.from->path.empty() ? "the start" : s.fetch.from->path) +
+        " at " + std::to_string(out->resume_offset));
+  } else {
+    Log("sending " + s.root);
+  }
+  s.stream = std::move(out);
+  s.state = SendState::kSending;
+  return true;
+}
+
+FileTransfer::Sending* FileTransfer::Current() {
+  for (auto it = sending_.begin(); it != sending_.end();) {
+    if (it->state == SendState::kSending) return &*it;
+    if (it->state == SendState::kQueued) {
+      if (Open(*it)) return &*it;
+      it = sending_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return nullptr;
+}
+
+bool FileTransfer::SendBulk(uint32_t type, std::string_view payload) {
   return options_.send_bulk ? options_.send_bulk(type, payload) : send_(type, payload);
 }
 
-std::string FileTransfer::SentLine(const OutStream& o) {
-  std::string line = "sent " + o.root + " (" + std::to_string(o.sent) + " bytes";
-  if (o.zstd && o.wire_sent < o.sent) {
-    char z[64];
-    snprintf(z, sizeof z, ", %.0f%% of that on the wire", 100.0 * static_cast<double>(o.wire_sent) / o.sent);
-    line += z;
-  }
-  return line + ")";
+bool FileTransfer::SendList(std::string_view payload) {
+  return options_.send_list ? options_.send_list(kFileListMessageType, payload) : SendBulk(kFileListMessageType, payload);
 }
 
-uint64_t FileTransfer::PumpBulk(uint64_t now, int64_t queued) {
-  // Enough waiting in the transport to keep a fast path busy between two
-  // refills, little enough that a cancel or a new copy is not stuck behind
-  // seconds of data. The transport's own congestion control sets the speed
-  // and puts the picture first.
-  constexpr int64_t kTarget = 1 << 20;
-  constexpr uint64_t kMaxUnacked = 64ull << 20;  // the receiver keeps up
-  constexpr uint64_t kRefillUs = 10'000;
-  OutStream& o = *out_;
-  if (now - o.reported_us >= 5'000'000) {
-    char line[160];
-    snprintf(line, sizeof line, "sending on the bulk channel, %lld KiB queued, %llu KiB unacknowledged, %.1f MB sent",
-             static_cast<long long>(queued / 1024), static_cast<unsigned long long>((o.sent - o.acked) / 1024),
-             o.sent / 1e6);
-    Log(line);
-    o.reported_us = now;
+// The message for a piece of a stream: zdata when that is worth it, otherwise data.
+std::string FileTransfer::Pack(const Sending& s, const std::string& chunk, uint32_t* type) {
+  *type = kFileDataMessageType;
+  if (!s.fetch.zstd) return EncodeClipboardData({s.fetch.id, s.sent}, chunk);
+  if (zstd_skip_ > 0) {
+    --zstd_skip_;
+    return EncodeClipboardData({s.fetch.id, s.sent}, chunk);
   }
-  std::string chunk;
-  while (!o.all_sent && queued < kTarget && o.sent - o.acked < kMaxUnacked) {
-    std::string error;
-    if (!o.Next(kChunk, &chunk, &error)) {
+  if (!zstd_out_) zstd_out_ = ZSTD_createCCtx();
+  zbuf_out_.resize(ZSTD_compressBound(chunk.size()));
+  const size_t n = ZSTD_compressCCtx(zstd_out_, zbuf_out_.data(), zbuf_out_.size(), chunk.data(), chunk.size(), kZstdLevel);
+  if (ZSTD_isError(n) || n > chunk.size() - (chunk.size() >> kZstdMinSavingShift)) {
+    if (++zstd_misses_ >= kZstdMissesBeforeSkip) {
+      zstd_misses_ = 0;
+      zstd_skip_ = kZstdSkip;
+    }
+    return EncodeClipboardData({s.fetch.id, s.sent}, chunk);
+  }
+  zstd_misses_ = 0;
+  *type = kFileZDataMessageType;
+  return EncodeClipboardData({s.fetch.id, s.sent}, std::string_view(zbuf_out_.data(), n));
+}
+
+uint64_t FileTransfer::unacked() const {
+  uint64_t n = 0;
+  for (const Sending& s : sending_) n += s.sent - s.acked;
+  return n;
+}
+
+uint64_t FileTransfer::Pump(uint64_t now, BulkGate& gate) {
+  // The transport's congestion control sets the speed and puts the picture
+  // first; here only as much is handed over as keeps the channel busy. Without
+  // its number (an older peer) what is not acknowledged stands for it.
+  Sending* s = Current();
+  if (!s) return now + 1'000'000;
+  uint64_t unacked = this->unacked();
+  if (now - reported_us_ >= 5'000'000) {
+    if (s->sent > 0) {
+      char line[160];
+      snprintf(line, sizeof line, "sending: %lld KiB waiting, %llu KiB unacknowledged, %.1f MB sent",
+               static_cast<long long>(gate.queued() / 1024), static_cast<unsigned long long>(unacked / 1024), s->sent / 1e6);
+      Log(line);
+    }
+    reported_us_ = now;
+  }
+  std::string chunk, error;
+  while (s && gate.Open() && unacked < kMaxUnacked) {
+    if (!s->stream->Next(kChunk, &chunk, &error)) {
       Log(error);
-      DropOutgoing("error", true);
-      StartNextStream();
-      return Now();
+      send_(kFileCancelMessageType, EncodeClipboardCancel({s->fetch.id, true, "error"}));
+      std::erase_if(sending_, [&](const Sending& x) { return &x == s; });
+      s = Current();
+      continue;
     }
     if (chunk.empty()) {
-      o.all_sent = true;
-      if (o.acked == o.sent) {
-        Log(SentLine(o));
-        out_.reset();
-        StartNextStream();
-        return Now();
-      }
-      break;
+      // All of it is on its way: the next one need not wait for the acknowledgement.
+      s->state = SendState::kSent;
+      s->stream.reset();
+      s = Current();
+      continue;
     }
     uint32_t type = 0;
-    const std::string msg = o.Pack(chunk, &type);
-    if (!SendData(type, msg)) {
+    const std::string msg = Pack(*s, chunk, &type);
+    if (!SendBulk(type, msg)) {
       Log("sending stopped: the connection is gone");
-      out_.reset();
-      fetches_.clear();
+      sending_.clear();
       return now + 1'000'000;
     }
-    o.sent += chunk.size();
-    o.wire_sent += msg.size();
-    queued += static_cast<int64_t>(msg.size());
+    s->sent += chunk.size();
+    s->wire += msg.size();
+    unacked += chunk.size();
+    gate.Sent(msg.size());
   }
-  return o.all_sent ? now + 1'000'000 : now + kRefillUs;  // all sent: acknowledgements wake the thread
+  return s ? now + BulkGate::kLookUs : now + 1'000'000;
 }
 
-uint64_t FileTransfer::Pump(uint64_t now) {
-  const uint64_t idle = now + 1'000'000;
-  if (!out_) return idle;
-  OutStream& o = *out_;
-  if (o.reported_us == 0) o.reported_us = now;
-  if (options_.bulk_queued) {
-    const int64_t queued = options_.bulk_queued();
-    if (queued >= 0) return PumpBulk(now, queued);
-  }
-  if (options_.congestion_events && now - o.congestion_checked_us >= kCongestionEveryUs) {
-    o.congestion_checked_us = now;
-    const uint64_t c = options_.congestion_events();
-    if (o.congestion_seen != 0 && c > o.congestion_seen) o.pacer.OnCongestion(now);
-    o.congestion_seen = std::max<uint64_t>(c, 1);
-  }
-  if (now - o.reported_us >= 5'000'000) {
-    // What holds a slow transfer back: the rate, the window or the path.
-    char line[160];
-    snprintf(line, sizeof line, "sending at %.1f Mbps, %llu KiB in flight (window %llu KiB), base delay %llu ms, %.1f MB sent",
-             o.pacer.rate_bps() / 1e6, static_cast<unsigned long long>((o.sent - o.acked) / 1024),
-             static_cast<unsigned long long>(o.pacer.Window() / 1024),
-             static_cast<unsigned long long>(o.pacer.base_delay_us() / 1000), o.sent / 1e6);
-    Log(line);
-    o.reported_us = now;
-  }
-  std::string chunk;
-  while (!o.all_sent) {
-    if (!o.pacer.CanSend(now, kChunk, o.wire_sent - o.wire_acked)) {
-      if (o.wire_sent - o.wire_acked + kChunk > o.pacer.Window()) return idle;  // waits for acknowledgements
-      return o.pacer.NextSendUs(now, kChunk);
-    }
-    std::string error;
-    if (!o.Next(kChunk, &chunk, &error)) {
-      Log(error);
-      DropOutgoing("error", true);
-      StartNextStream();
-      return Now();
-    }
-    if (chunk.empty()) {
-      o.all_sent = true;
-      if (o.acked == o.sent) {  // acknowledged already
-        Log(SentLine(o));
-        out_.reset();
-        StartNextStream();
-        return Now();
-      }
-      break;
-    }
-    uint32_t type = 0;
-    const std::string msg = o.Pack(chunk, &type);
-    if (!SendData(type, msg)) {
-      Log("sending stopped: the connection is gone");
-      out_.reset();
-      fetches_.clear();
-      return idle;
-    }
-    o.pacer.OnSent(now, msg.size());
-    o.sent += chunk.size();
-    o.wire_sent += msg.size();
-    o.marks.push_back({o.sent, o.wire_sent, now});
-    now = Now();
-  }
-  return idle;  // all sent: acknowledgements wake the thread
-}
-
-void FileTransfer::HandleAck(const std::string& payload, uint64_t now) {
+void FileTransfer::HandleAck(const std::string& payload) {
   auto a = DecodeClipboardAck(payload);
-  if (!a || !out_ || a->id != out_->id) return;
-  OutStream& o = *out_;
-  if (a->bytes > o.sent || a->bytes < o.acked) return;
-  uint64_t at = 0;
-  while (!o.marks.empty() && o.marks.front().sent <= a->bytes) {
-    at = o.marks.front().at;
-    o.wire_acked = o.marks.front().wire;
-    o.marks.pop_front();
-  }
-  if (at != 0) o.pacer.OnAck(now, now - at);
-  o.acked = a->bytes;
-  if (o.acked == o.sent) o.wire_acked = o.wire_sent;
-  if (o.all_sent && o.acked == o.sent) {
-    Log(SentLine(o));
-    out_.reset();
-    StartNextStream();
-  }
-}
-
-void FileTransfer::DropOutgoing(const std::string& reason, bool tell_peer) {
-  if (!out_) return;
-  if (tell_peer) send_(kFileCancelMessageType, EncodeClipboardCancel({out_->id, true, reason}));
-  out_.reset();
+  if (!a) return;
+  auto s = std::find_if(sending_.begin(), sending_.end(), [&](const Sending& x) { return x.fetch.id == a->id; });
+  if (s == sending_.end() || a->bytes > s->sent || a->bytes < s->acked) return;
+  s->acked = a->bytes;
+  if (s->state != SendState::kSent || s->acked != s->sent) return;
+  std::string line = "sent " + s->root + " (" + std::to_string(s->sent) + " bytes";
+  if (s->wire < s->sent) line += ", " + std::to_string(100 * s->wire / s->sent) + "% of that on the wire";
+  Log(line + ")");
+  sending_.erase(s);
 }
 
 // ---- pasting side --------------------------------------------------------------
@@ -1122,7 +1076,6 @@ uint64_t FileTransfer::WireAnnounce(uint64_t key) const {
 std::optional<std::vector<std::string>> FileTransfer::OnPeerAnnounce(uint64_t announce,
                                                                      const std::vector<FileEntry>& items,
                                                                      bool unique_ids) {
-  Withdraw();
   if (!options_.target || items.empty()) return std::nullopt;
   uint64_t key = announce;
   if (!unique_ids) {
@@ -1130,78 +1083,66 @@ std::optional<std::vector<std::string>> FileTransfer::OnPeerAnnounce(uint64_t an
     salted_[key] = announce;
   }
   peer_key_ = key;
-  auto paths = options_.target->Publish(key, items);
-  published_ = paths.has_value();
-  names_only_ = !published_;
-  return paths;
+  return options_.target->Publish(key, items, ending_);
 }
 
-void FileTransfer::Withdraw() {
-  if (peer_key_ == 0) return;
-  if (published_ && options_.target) options_.target->Withdraw(peer_key_);
-  published_ = false;
-  names_only_ = false;
-  peer_key_ = 0;
-}
-
-void FileTransfer::NamesPasted() {
-  if (!names_only_ || !options_.target) return;
-  names_only_ = false;  // once per copy
-  options_.target->OnNamesPasted();
-}
-
-void FileTransfer::RequestFileList(uint64_t announce, uint32_t item) {
-  if (options_.post) options_.post(kPostList, announce, item, {});
-}
-
-void FileTransfer::RequestFileFetch(uint64_t announce, uint32_t item, const std::string& name) {
-  if (options_.post) options_.post(kPostFetch, announce, item, name);
-}
-
-void FileTransfer::OnPosted(uint32_t kind, uint64_t key, uint32_t item, const std::string& name) {
-  FileTarget* t = options_.target.get();
-  if (!t || key == 0) return;
-  const uint64_t announce = WireAnnounce(key);
-  if (kind == kPostList) {
-    const uint64_t id = ++next_id_;
-    if (!send_(kFileListRequestMessageType, EncodeFileListRequest({announce, id, item}))) {
-      t->OnList(key, item, {}, "not connected");
-      return;
-    }
-    lists_[id] = {key, item};
-    return;
-  }
-  if (kind != kPostFetch || fetching_.count({key, item})) return;  // asked already
-  if (!IsSafeFileName(name) || options_.staging_dir.empty()) {
-    t->OnItemDone(key, item, "cannot write to the staging folder");
-    return;
-  }
+void FileTransfer::ListCopy(uint64_t key) {
   const uint64_t id = ++next_id_;
-  auto in = std::make_unique<InStream>();
-  in->id = id;
-  in->key = key;
-  in->item = item;
-  in->target = t;
-  const std::string dir = ItemDir(key, item);
-  FileFetch f{announce, id, item, Resumes().Take(key, item), true};
-  if (!f.from) RemoveTree(dir);  // a fetch that failed before
-  if (!MakeDirs(dir)) {
-    t->OnItemDone(key, item, "cannot write to the staging folder");
-    return;
+  if (send_(kFileListRequestMessageType, EncodeFileListRequest({key, id, kAllItems}))) {
+    lists_[id] = {key, kAllItems};
+  } else if (options_.listed) {
+    options_.listed(key, std::nullopt);
   }
-  in->base = dir + "/" + name;
-  if (!send_(kFileFetchMessageType, EncodeFileFetch(f))) {
-    if (f.from) Resumes().Put(key, item, *f.from);  // for the next try
-    t->OnItemDone(key, item, "not connected");
-    return;
+}
+
+void FileTransfer::OnClipboard(uint64_t key) {
+  if (options_.target) options_.target->OnClipboard(key);
+}
+
+void FileTransfer::DoWork() {
+  if (!connected_) return;
+  FileTarget* t = options_.target.get();
+  for (const PasteWork& w : t->TakeWork(this)) {
+    const uint64_t key = w.announce;
+    if (w.kind == PasteWork::Kind::kTree) {
+      const uint64_t id = ++next_id_;
+      // (A send that fails means the connection is gone: the target hears of it from Stop.)
+      const std::string request = EncodeFileListRequest({WireAnnounce(key), id, w.item});
+      if (send_(kFileListRequestMessageType, request)) lists_[id] = {key, w.item};
+      continue;
+    }
+    if (w.kind == PasteWork::Kind::kStop) {
+      auto in = std::find_if(ins_.begin(), ins_.end(),
+                             [&](const auto& x) { return x.second->key == key && x.second->item == w.item; });
+      if (in == ins_.end()) continue;
+      Log("nobody waits for " + w.name + " any more");
+      if (auto p = in->second->ResumePoint()) Resumes().Put(key, w.item, std::move(*p));
+      send_(kFileCancelMessageType, EncodeClipboardCancel({in->first, false, "cancelled"}));
+      ins_.erase(in);
+      continue;
+    }
+    if (!IsSafeFileName(w.name) || options_.staging_dir.empty()) {
+      t->OnItemDone(key, w.item, "cannot write to the staging folder");
+      continue;
+    }
+    auto in = std::make_unique<InStream>();
+    in->id = ++next_id_;
+    in->key = key;
+    in->item = w.item;
+    in->target = t;
+    in->from = Resumes().Take(key, w.item);
+    const std::string dir = ItemDir(key, w.item);
+    if (!in->from) RemoveTree(dir);  // a fetch that failed before
+    if (!MakeDirs(dir)) {
+      t->OnItemDone(key, w.item, "cannot write to the staging folder");
+      continue;
+    }
+    in->base = dir + "/" + w.name;
+    Log("fetching " + w.name + (in->from ? ", going on from " + (in->from->path.empty() ? w.name : in->from->path) : ""));
+    const FileFetch f{WireAnnounce(key), in->id, w.item, in->from, true};
+    ins_[in->id] = std::move(in);
+    send_(kFileFetchMessageType, EncodeFileFetch(f));
   }
-  if (f.from) {
-    Log("fetching " + name + ", going on from " + (f.from->path.empty() ? name : f.from->path));
-  } else {
-    Log("fetching " + name);
-  }
-  fetching_.insert({key, item});
-  ins_[id] = std::move(in);
 }
 
 void FileTransfer::HandleList(const std::string& payload) {
@@ -1214,7 +1155,13 @@ void FileTransfer::HandleList(const std::string& payload) {
   if (it == lists_.end()) return;
   const auto [key, item] = it->second;
   lists_.erase(it);
-  if (options_.target) options_.target->OnList(key, item, l->entries, l->error);
+  if (item == kAllItems) {
+    std::optional<std::vector<std::string>> paths;
+    if (l->error.empty() && key == peer_key_) paths = options_.target->Publish(key, l->entries, ending_);
+    if (options_.listed) options_.listed(key, std::move(paths));
+    return;
+  }
+  options_.target->OnList(key, item, l->entries, l->error);
 }
 
 void FileTransfer::HandleData(const std::string& payload, bool compressed) {
@@ -1261,13 +1208,8 @@ void FileTransfer::HandleCancel(const std::string& payload) {
     if (ins_.count(c->id)) FinishIncoming(c->id, c->reason.empty() ? "cancelled" : c->reason, false);
     return;
   }
-  // The peer gave up a fetch of ours to send.
-  if (out_ && out_->id == c->id) {
-    DropOutgoing(c->reason, false);
-    StartNextStream();
-  }
-  fetches_.erase(std::remove_if(fetches_.begin(), fetches_.end(), [&](const FileFetch& f) { return f.id == c->id; }),
-                 fetches_.end());
+  // The peer gave up a fetch: nothing more of it leaves.
+  std::erase_if(sending_, [&](const Sending& x) { return x.fetch.id == c->id; });
 }
 
 void FileTransfer::FinishIncoming(uint64_t id, const std::string& error, bool tell_peer) {
@@ -1276,15 +1218,15 @@ void FileTransfer::FinishIncoming(uint64_t id, const std::string& error, bool te
   std::unique_ptr<InStream> in = std::move(it->second);
   ins_.erase(it);
   if (tell_peer) send_(kFileCancelMessageType, EncodeClipboardCancel({id, false, "error"}));
-  fetching_.erase({in->key, in->item});
   if (!error.empty()) Log("fetching " + in->base + " failed: " + error);
   const uint64_t key = in->key;
   const uint32_t item = in->item;
   in.reset();  // closes the file being written
+  if (!error.empty()) RemoveTree(ItemDir(key, item));
   if (options_.target) options_.target->OnItemDone(key, item, error);
 }
 
-void FileTransfer::Handle(uint32_t type, const std::string& payload, uint64_t now) {
+void FileTransfer::Handle(uint32_t type, const std::string& payload) {
   switch (type) {
     case kFileListRequestMessageType:
       HandleListRequest(payload);
@@ -1302,7 +1244,7 @@ void FileTransfer::Handle(uint32_t type, const std::string& payload, uint64_t no
       HandleData(payload, true);
       return;
     case kFileAckMessageType:
-      HandleAck(payload, now);
+      HandleAck(payload);
       return;
     case kFileCancelMessageType:
       HandleCancel(payload);

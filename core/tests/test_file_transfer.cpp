@@ -9,6 +9,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #include "fake_clipboard.h"
 #include "rdmachine/clipboard_sync.h"
@@ -73,14 +74,25 @@ struct TempDir {
 
 // Where the peer's files would appear: records what FileTransfer tells it.
 struct FakeTarget : FileTarget {
-  void SetRequester(FileRequester* r) override { requester = r; }
+  void SetRequester(FileRequester* r) override {
+    requester = r;
+    if (!work.empty()) r->Wake();
+  }
   void DropRequester(FileRequester* r) override {
     if (requester == r) requester = nullptr;
   }
-  void OnNamesPasted() override { ++names_pasted; }
+  std::vector<PasteWork> TakeWork(FileRequester*) override { return std::exchange(work, {}); }
+  void OnNamesPasted(size_t many) override {
+    ++names_pasted;
+    too_many = many;
+  }
+  void Ask(PasteWork::Kind kind, uint64_t announce, uint32_t item, const std::string& name) {
+    work.push_back({kind, announce, item, name});
+    if (requester) requester->Wake();
+  }
   // Finder copying item `item` of what is published.
-  void Fetch(uint32_t item) { requester->RequestFileFetch(published, item, published_items[item].path); }
-  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items) override {
+  void Fetch(uint32_t item) { Ask(PasteWork::Kind::kFetch, published, item, published_items[item].path); }
+  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items, const std::atomic<bool>&) override {
     if (!can_publish) return std::nullopt;
     published = announce;
     published_items = items;
@@ -88,7 +100,7 @@ struct FakeTarget : FileTarget {
     for (const auto& e : items) out.push_back("/placeholders/" + e.path);
     return out;
   }
-  void Withdraw(uint64_t announce) override { withdrawn.push_back(announce); }
+  void OnClipboard(uint64_t announce) override { on_clipboard = announce; }
   void OnList(uint64_t, uint32_t, const std::vector<FileEntry>& entries, const std::string& error) override {
     listed = entries;
     list_error = error;
@@ -107,7 +119,9 @@ struct FakeTarget : FileTarget {
   FileRequester* requester = nullptr;
   uint64_t published = 0;
   std::vector<FileEntry> published_items;
-  std::vector<uint64_t> withdrawn;
+  uint64_t on_clipboard = 0;
+  std::vector<PasteWork> work;
+  size_t too_many = 0;
   std::vector<FileEntry> listed;
   std::string list_error;
   int lists = 0, progress = 0, names_pasted = 0;
@@ -127,7 +141,6 @@ uint64_t g_now_us = 1'000'000;
 ClipboardSync::Options Fast(std::shared_ptr<FileTarget> target = nullptr, std::string staging = "") {
   ClipboardSync::Options o;
   o.hello_wait_ms = 0;
-  o.pacer.start_bps = 1e9;
   o.clock = [] { return g_now_us; };
   o.file_target = std::move(target);
   o.file_staging_dir = std::move(staging);
@@ -311,14 +324,13 @@ TEST(FileTransfer, PastingAFolderBringsTheWholeTree) {
   Exchange(a, b);
   ASSERT_TRUE(target->requester);
 
-  target->requester->RequestFileList(target->published, 0);
+  target->Ask(PasteWork::Kind::kTree, target->published, 0, "");
   Exchange(a, b);
   ASSERT_EQ(target->lists, 1);
   EXPECT_EQ(target->list_error, "");
   EXPECT_EQ(target->listed.size(), 6u);
 
   target->Fetch(0);
-  target->Fetch(0);  // once is enough
   Exchange(a, b);
   ASSERT_EQ(target->done, std::vector<std::string>{""});
   EXPECT_EQ(a.Count(kFileFetchMessageType), 0u);
@@ -363,9 +375,9 @@ TEST(FileTransfer, ANewCopyWithdrawsButAnOldOneCanStillBeFetched) {
   const std::string name = target->published_items[0].path;
   b.clipboard->Copy("something else");  // copied on the pasting side
   Exchange(a, b);
-  EXPECT_EQ(target->withdrawn, std::vector<uint64_t>{first});
+  EXPECT_EQ(target->on_clipboard, 0u);
   // Finder may still be copying from it: the copying side still answers.
-  target->requester->RequestFileFetch(first, 0, name);
+  target->Ask(PasteWork::Kind::kFetch, first, 0, name);
   Exchange(a, b);
   ASSERT_EQ(target->done, std::vector<std::string>{""});
   EXPECT_EQ(ReadFile(staging.path + "/" + std::to_string(first) + "/0/single.txt"), "hello");
@@ -397,7 +409,7 @@ TEST(FileTransfer, AnnouncementIdsAreUniqueAcrossSessions) {
 
 TEST(FileTransfer, APasteUnderWayGoesOnWhenEitherSideCopiesSomethingElse) {
   TempDir src;
-  const std::string big = Pattern(6'000'000, 5);
+  const std::string big = Noise(6'000'000, 5);
   WriteFile(src.path + "/big.bin", big);
   TempDir staging;
   auto target = std::make_shared<FakeTarget>();
@@ -466,7 +478,7 @@ TEST(FileTransfer, AFetchCutShortGoesOnInTheNextSession) {
   Exchange(*a, *b);
   ASSERT_TRUE(target->requester);
   target->ready.clear();
-  target->requester->RequestFileFetch(key, 0, "f");
+  target->Ask(PasteWork::Kind::kFetch, key, 0, "f");
   Exchange(*a, *b);
   ASSERT_EQ(target->done, std::vector<std::string>{""});
   const std::string dir = staging.path + "/" + std::to_string(key) + "/0/f";
@@ -586,7 +598,7 @@ TEST(FileTransfer, MalformedOrOversizedCompressedDataFailsTheFetch) {
 
 TEST(FileTransfer, AFileChangedMeanwhileStartsOver) {
   TempDir src;
-  const std::string first = Pattern(8'000'000, 9);
+  const std::string first = Noise(8'000'000, 9);
   WriteFile(src.path + "/x.bin", first);
   TempDir staging;
   auto target = std::make_shared<FakeTarget>();
@@ -611,7 +623,7 @@ TEST(FileTransfer, AFileChangedMeanwhileStartsOver) {
   a->sync.Begin();
   b->sync.Begin();
   Exchange(*a, *b);
-  target->requester->RequestFileFetch(key, 0, "x.bin");
+  target->Ask(PasteWork::Kind::kFetch, key, 0, "x.bin");
   Exchange(*a, *b);
   ASSERT_EQ(target->done, std::vector<std::string>{""});
   EXPECT_EQ(ReadFile(staging.path + "/" + std::to_string(key) + "/0/x.bin"), second);

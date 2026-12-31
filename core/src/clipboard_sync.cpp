@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <map>
+#include <utility>
 
 namespace rdm {
 
@@ -83,14 +84,22 @@ namespace {
 // Data messages: small enough to interleave with other messages, large
 // enough to keep the per-message cost low.
 constexpr size_t kChunk = 128 * 1024;
-// What the peer may have queued here before the sync thread takes it: its
-// window is far smaller; more means a broken peer.
-constexpr size_t kMaxQueuedBytes = 64u << 20;
-constexpr uint64_t kCongestionEveryUs = 50'000;
-// Not message types: a promise asking the sync thread to fetch, and the
-// file target asking for a list or an item.
+// What the peer may have queued here before the sync thread takes it: twice
+// what one of these has on its way at most; more means a broken peer.
+constexpr size_t kMaxQueuedBytes = 96u << 20;
+// Up to here a format goes on the message channel, ahead of the picture and of
+// any file on its way; more goes below the picture (rdaccel's bulk channel).
+constexpr size_t kShort = 64 * 1024;
+// How much of it may be on its way there without an acknowledgement: with a
+// file's 32 MiB (FileTransfer) less than an older peer queues (64 MiB).
+constexpr uint64_t kMaxUnacked = 16ull << 20;
+// An announcement goes packed from here on, and lists its files as long as it
+// stays under the second number (what 1000 files took before version 6).
+constexpr size_t kPackFrom = 1024;
+constexpr size_t kMaxAnnouncement = 64 * 1024;
+// Not a message type: a promise asking the sync thread to fetch (no format:
+// the list of the copy's files).
 constexpr uint32_t kLocalFetchEvent = 0;
-constexpr uint32_t kLocalFileEvent = 0xFFFF0001;
 
 uint64_t SteadyUs() {
   return static_cast<uint64_t>(
@@ -127,11 +136,72 @@ struct ClipboardPromise::Hub {
   ClipboardSync* sync = nullptr;  // null once the sync has stopped
   uint64_t announce = 0;          // the peer's current announcement; promises of others are void
   std::map<std::string, Result> results;  // by MIME type
+  // The files of a copy that was announced by their number.
+  enum class List { kNotAsked, kAsked, kHere, kFailed } list = List::kNotAsked;
+  std::vector<std::string> paths;
 };
 
 ClipboardPromise::ClipboardPromise(std::shared_ptr<Hub> hub, uint64_t announce, std::vector<std::string> formats,
-                                   std::vector<std::string> file_paths)
-    : hub_(std::move(hub)), announce_(announce), formats_(std::move(formats)), file_paths_(std::move(file_paths)) {}
+                                   Files files)
+    : hub_(std::move(hub)), announce_(announce), formats_(std::move(formats)), files_(std::move(files)) {}
+
+std::optional<std::string> ClipboardPromise::FilePath(size_t i, const std::function<bool(const std::string&)>& there,
+                                                      const std::function<void()>& pump, int wait_ms) {
+  const uint64_t limit = static_cast<uint64_t>(wait_ms) * 1000;
+  auto pause = [&] {
+    if (pump) {
+      pump();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  };
+  if (i >= files_.count || waited_us_ >= limit) return std::nullopt;
+  std::string path;
+  {
+    std::unique_lock lock(hub_->mu);
+    if (files_.paths.empty()) {
+      // Only their number is known so far: the peer is asked now that somebody pastes.
+      const uint64_t asked = SteadyUs();
+      while (hub_->announce == announce_ && hub_->sync && hub_->list != Hub::List::kHere) {
+        if (hub_->list == Hub::List::kFailed || SteadyUs() - asked > 30'000'000) return std::nullopt;
+        if (hub_->list == Hub::List::kNotAsked) {
+          hub_->list = Hub::List::kAsked;
+          hub_->sync->PostLocalFetch(announce_, {});
+        }
+        lock.unlock();
+        pause();
+        lock.lock();
+      }
+      if (hub_->announce != announce_ || !hub_->sync || hub_->paths.size() != files_.count) return std::nullopt;
+      files_.paths = hub_->paths;
+    }
+    path = files_.paths[i];
+  }
+  const uint64_t begin = SteadyUs(), before = waited_us_;
+  while (!there(path)) {
+    if (!files_.target->Offered(files_.key)) return std::nullopt;
+    if (before + (SteadyUs() - begin) >= limit) {
+      waited_us_ = limit;
+      return std::nullopt;
+    }
+    pause();
+  }
+  waited_us_ = 0;
+  // (Looked at last: a copy that cannot be pasted any more has its files on disk for a while.)
+  if (!files_.target->Offered(files_.key)) return std::nullopt;
+  return path;
+}
+
+void Clipboard::Leave(const std::string& peer, const Left& left) {
+  std::lock_guard lock(left_mu_);
+  left_[peer] = left;
+}
+
+std::optional<Clipboard::Left> Clipboard::LeftBy(const std::string& peer) const {
+  std::lock_guard lock(left_mu_);
+  auto it = left_.find(peer);
+  return it == left_.end() ? std::nullopt : std::optional(it->second);
+}
 
 std::optional<std::string> ClipboardPromise::FetchFormat(const std::string& mime, const std::function<void()>& pump,
                                                          int stall_ms) {
@@ -171,13 +241,7 @@ std::optional<std::string> ClipboardPromise::FetchFormat(const std::string& mime
 struct ClipboardSync::Outgoing {
   uint64_t id = 0;
   std::string data;
-  uint64_t sent = 0, acked = 0;
-  std::deque<std::pair<uint64_t, uint64_t>> marks;  // (sent up to, at)
-  TransferPacer pacer;
-  uint64_t congestion_seen = 0;
-  uint64_t congestion_checked_us = 0;
-
-  explicit Outgoing(const TransferPacer::Options& o) : pacer(o) {}
+  uint64_t sent = 0, acked = 0;  // all sent: only the last acknowledgement is missing
 };
 
 struct ClipboardSync::Incoming {
@@ -196,20 +260,31 @@ ClipboardSync::ClipboardSync(std::shared_ptr<Clipboard> clipboard, SendFn send, 
   FileTransfer::Options fo;
   fo.target = options_.file_target;
   fo.staging_dir = options_.file_staging_dir;
-  fo.pacer = options_.pacer;
-  fo.congestion_events = options_.congestion_events;
   fo.clock = options_.clock;
   fo.log = options_.log;
   fo.send_bulk = options_.send_bulk;
   fo.bulk_queued = options_.bulk_queued;
-  fo.post = [this](uint32_t kind, uint64_t announce, uint32_t item, const std::string& name) {
+  fo.send_list = [this](uint32_t type, std::string_view payload) {
+    if (!PeerSpeaks(kClipboardCurrentVersion) || payload.size() < kPackFrom) return SendBulk(type, payload);
+    const std::string packed = PackClipboardMessage(type, payload);
+    return !packed.empty() && SendBulk(kClipboardPackedMessageType, packed);
+  };
+  fo.wake = [this] {
     {
       std::lock_guard lock(mu_);
       if (stop_) return;
-      events_.emplace_back(kLocalFileEvent, std::to_string(kind) + " " + std::to_string(announce) + " " +
-                                                std::to_string(item) + "\n" + name);
+      files_wake_ = true;
     }
     wake_.notify_all();
+  };
+  fo.listed = [this](uint64_t key, std::optional<std::vector<std::string>> paths) {
+    {
+      std::lock_guard lock(hub_->mu);
+      if (hub_->announce != key) return;
+      hub_->list = paths ? ClipboardPromise::Hub::List::kHere : ClipboardPromise::Hub::List::kFailed;
+      if (paths) hub_->paths = std::move(*paths);
+    }
+    hub_->cv.notify_all();
   };
   files_ = std::make_unique<FileTransfer>(send_, std::move(fo));
 }
@@ -220,7 +295,8 @@ bool ClipboardSync::IsClipboardMessage(uint32_t type) {
   return type == kClipboardTextMessageType || type == kClipboardHelloMessageType ||
          type == kClipboardOfferMessageType || type == kClipboardDataMessageType ||
          type == kClipboardAckMessageType || type == kClipboardCancelMessageType ||
-         type == kClipboardAnnounceMessageType || type == kClipboardRequestMessageType || IsFileMessage(type);
+         type == kClipboardAnnounceMessageType || type == kClipboardRequestMessageType ||
+         type == kClipboardPackedMessageType || IsFileMessage(type);
 }
 
 uint64_t ClipboardSync::Now() const { return options_.clock ? options_.clock() : SteadyUs(); }
@@ -251,10 +327,14 @@ void ClipboardSync::Stop() {
     events_bytes_ = 0;
   }
   wake_.notify_all();
+  files_->Ending();  // the thread may be waiting for the system
   if (thread_.joinable()) thread_.join();
   incoming_.reset();
   outgoing_.reset();
-  if (files_) files_->Stop();
+  files_->Stop();
+  // (Without a hello there was no connection: the one before left off where it did.)
+  if (begun_ && hello_sent_) clipboard_->Leave(Peer(), {settled_count_, announced_id_, announced_count_, heard_, Now()});
+  begun_ = false;
 }
 
 void ClipboardSync::OnMessage(uint32_t type, const uint8_t* payload, size_t n) {
@@ -282,14 +362,19 @@ void ClipboardSync::PostLocalFetch(uint64_t announce, const std::string& mime) {
 }
 
 void ClipboardSync::Begin() {
-  if (options_.go_on_from) {
-    // A copy made since then shows as a change at the first look.
-    seen_count_ = options_.go_on_from->change_count;
-    untold_ = options_.go_on_from->untold;
-  } else {
-    seen_count_ = clipboard_->ChangeCount();
+  begun_ = true;
+  seen_count_ = settled_count_ = clipboard_->ChangeCount();
+  if (const auto left = clipboard_->LeftBy(Peer())) {
+    announced_id_ = left->announced;
+    announced_count_ = left->announced_count;
+    unread_ = true;
+    heard_ = left->heard;
+    if (Now() - left->at_us < static_cast<uint64_t>(kSessionComesBackSeconds * 1e6)) settled_count_ = left->settled;
   }
-  send_pending_ = untold_ && CanSend(options_.mode);
+  send_pending_ = settled_count_ != seen_count_ && CanSend(options_.mode);
+  // What was put there in an earlier session may have been copied over since.
+  const auto p = clipboard_->CurrentPromise();
+  files_->OnClipboard(p ? p->files().key : 0);
 }
 
 void ClipboardSync::PollOnce() { Step(/*check_clipboard=*/true); }
@@ -305,12 +390,29 @@ void ClipboardSync::Run() {
     lock.lock();
     const uint64_t after = Now();
     if (wake > after) {
-      wake_.wait_for(lock, std::chrono::microseconds(wake - after), [this] { return stop_ || !events_.empty(); });
+      wake_.wait_for(lock, std::chrono::microseconds(wake - after),
+                     [this] { return stop_ || (hello_sent_ && (files_wake_ || !events_.empty())); });
     }
   }
 }
 
 uint64_t ClipboardSync::Step(bool check_clipboard) {
+  uint64_t now = Now();
+  // The hello goes first: it tells the peer how to talk to this side. Until it
+  // has gone out the connection is not up, and nothing else is done: what is
+  // asked of this side waits, and what waits for a connection is not asked.
+  bool hello_now = false;
+  if (!hello_sent_) {
+    ClipboardHello h;
+    if (CanSend(options_.mode)) {
+      (clipboard_->ChangeCount() == announced_count_ ? h.current : h.gone) = announced_id_;
+    }
+    if (!send_(kClipboardHelloMessageType, EncodeClipboardHello(h))) return now + 1'000'000;
+    hello_sent_ = hello_now = true;
+    hello_sent_us_ = now;
+    files_->Connected();
+  }
+
   std::deque<std::pair<uint32_t, std::string>> events;
   bool overflow;
   {
@@ -320,38 +422,49 @@ uint64_t ClipboardSync::Step(bool check_clipboard) {
     overflow = overflow_;
     overflow_ = false;
   }
-  uint64_t now = Now();
-
-  // The hello goes first: it tells the peer how to talk to this side.
-  bool hello_now = false;
-  if (!hello_sent_ && send_(kClipboardHelloMessageType, EncodeClipboardHello({}))) {
-    hello_sent_ = true;
-    hello_sent_us_ = now;
-    hello_now = true;
-  }
 
   if (overflow && incoming_) DropIncoming("error", true, "the peer sent too much at once");
-  for (auto& [type, payload] : events) Handle(type, payload, now);
+  auto work = [this] {
+    {
+      std::lock_guard lock(mu_);
+      if (!files_wake_) return;
+      files_wake_ = false;
+    }
+    files_->DoWork();
+  };
+  for (auto& [type, payload] : events) {
+    Handle(type, payload);
+    work();  // (a cancel does not wait until a full queue has been written to disk)
+  }
+  work();
 
   if (check_clipboard) {
     const int64_t count = clipboard_->ChangeCount();
     if (count != seen_count_) {
       seen_count_ = count;
-      untold_ = true;
-      if (CanSend(options_.mode)) send_pending_ = true;
+      if (CanSend(options_.mode)) {
+        send_pending_ = true;
+      } else {
+        settled_count_ = count;
+      }
       // Copied here: the peer's copy is no longer what a paste here gets.
       DropPromise();
+      const auto p = clipboard_->CurrentPromise();
+      files_->OnClipboard(p ? p->files().key : 0);
     }
   }
 
   // Once connected (the hello went out), and once the peer has said whether
   // it speaks this version (or has had time to).
-  const bool peer_new = peer_hello_ && peer_hello_->version >= kClipboardPromiseVersion;
+  const bool peer_new = PeerSpeaks(kClipboardPromiseVersion);
   if (send_pending_ && hello_sent_ &&
       (peer_new || (!hello_now && now - hello_sent_us_ >= static_cast<uint64_t>(options_.hello_wait_ms) * 1000))) {
     std::optional<ClipboardContent> content = clipboard_->Read();
-    if (!content || content->empty() || content == last_synced_) {
-      send_pending_ = false;  // nothing (shareable) to announce, or the peer has it already
+    // (Copied again is a new copy also when it looks the same: the file at that
+    // path may have changed. Only an older peer, which is sent the text itself,
+    // is spared a repetition.)
+    if (!content || content->empty() || (!peer_new && content == last_synced_)) {
+      send_pending_ = false;  // nothing (shareable) to announce
     } else if (Announce(*content)) {
       send_pending_ = false;
     }
@@ -359,31 +472,37 @@ uint64_t ClipboardSync::Step(bool check_clipboard) {
   }
 
   ServeNextRequest();
+  // One look at the channel for both; what somebody waits for in an application
+  // goes before files.
   const uint64_t t = Now();
-  return std::min(Pump(t), files_->Pump(t));
+  gate_.Look(t, options_.bulk_queued ? options_.bulk_queued() : -1,
+             files_->unacked() + (outgoing_ ? outgoing_->sent - outgoing_->acked : 0));
+  return std::min(Pump(t), files_->Pump(t, gate_));
 }
 
-void ClipboardSync::Handle(uint32_t type, const std::string& payload, uint64_t now) {
+void ClipboardSync::Handle(uint32_t type, const std::string& payload) {
   switch (type) {
     case kLocalFetchEvent: {
       const size_t nl = payload.find('\n');
       if (nl == std::string::npos) return;
-      LocalFetch(std::stoull(payload.substr(0, nl)), payload.substr(nl + 1));
+      const uint64_t announce = std::stoull(payload.substr(0, nl));
+      if (nl + 1 < payload.size()) {
+        LocalFetch(announce, payload.substr(nl + 1));
+      } else if (peer_announce_ && peer_announce_->id == announce) {
+        files_->ListCopy(announce);
+      }
       return;
     }
-    case kLocalFileEvent: {
-      unsigned kind = 0, item = 0;
-      unsigned long long announce = 0;
-      const size_t nl = payload.find('\n');
-      if (nl != std::string::npos && sscanf(payload.c_str(), "%u %llu %u", &kind, &announce, &item) == 3) {
-        files_->OnPosted(kind, announce, item, payload.substr(nl + 1));
-      }
+    case kClipboardPackedMessageType: {
+      // Only what is worth packing: an announcement or a list.
+      auto m = UnpackClipboardMessage(payload);
+      if (m && (m->type == kClipboardAnnounceMessageType || m->type == kFileListMessageType)) Handle(m->type, m->payload);
       return;
     }
     case kClipboardHelloMessageType:
       if (auto h = DecodeClipboardHello(payload)) {
         if (!peer_hello_) Log("peer speaks clipboard version " + std::to_string(h->version));
-        peer_hello_ = *h;
+        HandleHello(*h);
       }
       return;
     case kClipboardTextMessageType: {
@@ -407,7 +526,7 @@ void ClipboardSync::Handle(uint32_t type, const std::string& payload, uint64_t n
       HandleAnnounce(payload);
       return;
     case kClipboardRequestMessageType:
-      HandleRequest(payload, now);
+      HandleRequest(payload);
       return;
     case kClipboardOfferMessageType:
       HandleOffer(payload);
@@ -416,13 +535,13 @@ void ClipboardSync::Handle(uint32_t type, const std::string& payload, uint64_t n
       HandleData(payload);
       return;
     case kClipboardAckMessageType:
-      HandleAck(payload, now);
+      HandleAck(payload);
       return;
     case kClipboardCancelMessageType:
       HandleCancel(payload);
       return;
   }
-  if (IsFileMessage(type)) files_->Handle(type, payload, now);
+  if (IsFileMessage(type)) files_->Handle(type, payload);
 }
 
 void ClipboardSync::WriteToClipboard(const ClipboardContent& content) {
@@ -431,8 +550,9 @@ void ClipboardSync::WriteToClipboard(const ClipboardContent& content) {
   if (std::optional<int64_t> written = clipboard_->Write(content)) {
     // Changes before ours are overwritten; changes after it show up as a
     // different count.
-    seen_count_ = *written;
-    untold_ = send_pending_ = false;
+    seen_count_ = settled_count_ = *written;
+    send_pending_ = false;
+    files_->OnClipboard(0);
   } else {
     Log("could not write the peer's copy to the clipboard");
   }
@@ -442,8 +562,7 @@ void ClipboardSync::WriteToClipboard(const ClipboardContent& content) {
 // ---- copying side ---------------------------------------------------------
 
 bool ClipboardSync::Announce(const ClipboardContent& content) {
-  const bool peer_new = peer_hello_ && peer_hello_->version >= kClipboardPromiseVersion;
-  if (!peer_new) {
+  if (!PeerSpeaks(kClipboardPromiseVersion)) {
     // An older peer cannot ask at paste time: it gets plain text now, or
     // nothing.
     last_synced_ = content;
@@ -458,7 +577,7 @@ bool ClipboardSync::Announce(const ClipboardContent& content) {
       last_synced_.reset();
       return false;
     }
-    untold_ = false;
+    settled_count_ = seen_count_;
     return true;
   }
 
@@ -468,36 +587,68 @@ bool ClipboardSync::Announce(const ClipboardContent& content) {
     if (TextMime(f.mime) && !IsValidUtf8(f.data)) continue;
     offered.formats.push_back(f);
   }
-  // Files and folders, to a peer that can take them.
-  std::vector<std::string> file_paths;
-  std::vector<FileEntry> files;
-  if (!content.files.empty() && peer_hello_->version >= kClipboardFilesVersion) {
-    files = FileTransfer::Describe(content.files, &file_paths);
-  }
-  if (offered.empty() && files.empty()) {
-    last_synced_ = content;
-    return true;
-  }
   ClipboardAnnounce a;
   // Unique, not counted: the other side may still be fetching an earlier
-  // copy's files, also after a reconnect (file_transfer.h).
-  a.id = NewCopyId();
+  // copy's files, also after a reconnect (file_transfer.h). Said again, because
+  // the connection dropped before the peer confirmed it, it is the same copy.
+  a.id = seen_count_ == announced_count_ && announced_id_ != 0 ? announced_id_ : NewCopyId();
   for (const auto& f : offered.formats) a.formats.push_back(f.mime);
-  a.files = std::move(files);
-  if (!send_(kClipboardAnnounceMessageType, EncodeClipboardAnnounce(a))) return false;
-  files_->SetOffered(a.id, std::move(file_paths));
+  // Files and folders, to a peer that can take them: all of them or none.
+  const bool current = PeerSpeaks(kClipboardCurrentVersion);
+  std::vector<std::string> file_paths;
+  std::string list;
+  if (!content.files.empty() && PeerSpeaks(kClipboardFilesVersion)) {
+    const size_t limit = current ? kMaxCopiedFiles : kMaxFilesBefore6;
+    if (content.files.size() <= limit) {
+      a.files = FileTransfer::Describe(content.files, &file_paths);
+      if (file_paths.size() < content.files.size()) {
+        Log(std::to_string(content.files.size() - file_paths.size()) + " of the copied files cannot be read");
+      }
+    } else {
+      if (current) a.file_count = content.files.size();
+      Log(std::to_string(content.files.size()) + " files copied, more than the " + std::to_string(limit) +
+          " that can be pasted on the other side: only their names go");
+    }
+  }
+  if (offered.empty() && a.files.empty() && !a.file_count) {
+    last_synced_ = content;
+    settled_count_ = seen_count_;
+    return true;
+  }
+  std::string message = EncodeClipboardAnnounce(a);
+  uint32_t type = kClipboardAnnounceMessageType;
+  if (current && message.size() >= kPackFrom) {
+    std::string packed = PackClipboardMessage(type, message);
+    if (packed.size() > kMaxAnnouncement) {
+      // Nobody may ever paste it: their number is enough until somebody does.
+      list = EncodeFileEntries(a.files);
+      a.file_count = a.files.size();
+      a.files.clear();
+      message = EncodeClipboardAnnounce(a);
+    } else {
+      message = std::move(packed);
+      type = kClipboardPackedMessageType;
+    }
+  }
+  if (!send_(type, message)) return false;
+  files_->SetOffered(a.id, std::move(file_paths), std::move(list));
   // Whatever was being sent for the previous copy is no use any more.
   if (outgoing_) DropOutgoing("superseded", true);
   requests_.clear();
   announced_id_ = a.id;
+  announced_count_ = seen_count_;
   announced_ = std::move(offered);
+  unread_ = false;
   last_synced_ = content;
-  untold_ = false;
+  if (!current) settled_count_ = seen_count_;  // (from version 6 on the peer confirms it)
   return true;
 }
 
-void ClipboardSync::HandleRequest(const std::string& payload, uint64_t now) {
-  (void)now;
+bool ClipboardSync::SendBulk(uint32_t type, std::string_view payload) {
+  return options_.send_bulk ? options_.send_bulk(type, payload) : send_(type, payload);
+}
+
+void ClipboardSync::HandleRequest(const std::string& payload) {
   auto r = DecodeClipboardRequest(payload);
   if (!r) return;
   requests_.push_back(*r);
@@ -509,7 +660,12 @@ void ClipboardSync::ServeNextRequest() {
   while (!outgoing_ && !requests_.empty()) {
     const ClipboardRequest r = requests_.front();
     requests_.pop_front();
-    auto out = std::make_unique<Outgoing>(options_.pacer);
+    if (r.announce == announced_id_ && std::exchange(unread_, false)) {
+      // Announced on an earlier connection: what it was is still on the clipboard, or gone.
+      if (clipboard_->ChangeCount() == announced_count_) {
+        if (auto c = clipboard_->Read()) announced_ = std::move(*c);
+      }
+    }
     ClipboardOffer offer;
     offer.id = ++next_id_;
     offer.request = r.id;
@@ -522,58 +678,48 @@ void ClipboardSync::ServeNextRequest() {
     } else {
       offer.format = r.format;
       offer.size = data->size();
-      out->id = offer.id;
-      out->data = *data;
     }
-    if (!send_(kClipboardOfferMessageType, EncodeClipboardOffer(offer))) {
+    // The answer and its data go the same way, so they arrive in order.
+    const bool bulk = offer.size > kShort;
+    const std::string answer = EncodeClipboardOffer(offer);
+    bool ok = bulk ? SendBulk(kClipboardOfferMessageType, answer) : send_(kClipboardOfferMessageType, answer);
+    if (ok && offer.size > 0 && !bulk) ok = send_(kClipboardDataMessageType, EncodeClipboardData({offer.id, 0}, *data));
+    if (!ok) {
       requests_.clear();  // not connected: the peer's promise gives up by itself
       return;
     }
-    if (offer.skipped.empty()) outgoing_ = std::move(out);
+    if (offer.size == 0) continue;
+    // The next answer waits for this one's last acknowledgement: the other side takes one at a time.
+    outgoing_ = std::make_unique<Outgoing>();
+    outgoing_->id = offer.id;
+    outgoing_->data = *data;
+    outgoing_->sent = bulk ? 0 : data->size();
   }
 }
 
 uint64_t ClipboardSync::Pump(uint64_t now) {
   const uint64_t idle = now + 1'000'000;
-  if (!outgoing_) return idle;
+  if (!outgoing_ || outgoing_->sent == outgoing_->data.size()) return idle;  // acknowledgements wake the thread
   Outgoing& o = *outgoing_;
-  if (options_.congestion_events && now - o.congestion_checked_us >= kCongestionEveryUs) {
-    o.congestion_checked_us = now;
-    const uint64_t c = options_.congestion_events();
-    if (o.congestion_seen != 0 && c > o.congestion_seen) o.pacer.OnCongestion(now);
-    o.congestion_seen = std::max<uint64_t>(c, 1);
-  }
-  while (o.sent < o.data.size()) {
-    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk, o.data.size() - o.sent));
-    if (!o.pacer.CanSend(now, n, o.sent - o.acked)) {
-      if (o.sent - o.acked + n > o.pacer.Window()) return idle;  // waits for acknowledgements
-      return o.pacer.NextSendUs(now, n);
-    }
-    const std::string_view bytes = std::string_view(o.data).substr(o.sent, n);
-    if (!send_(kClipboardDataMessageType, EncodeClipboardData({o.id, o.sent}, bytes))) {
+  while (o.sent < o.data.size() && gate_.Open() && o.sent - o.acked < kMaxUnacked) {
+    const std::string_view bytes = std::string_view(o.data).substr(o.sent, kChunk);
+    if (!SendBulk(kClipboardDataMessageType, EncodeClipboardData({o.id, o.sent}, bytes))) {
       Log("sending stopped: the connection is gone");
       outgoing_.reset();
       return idle;
     }
-    o.pacer.OnSent(now, n);
-    o.sent += n;
-    o.marks.emplace_back(o.sent, now);
-    now = Now();
+    o.sent += bytes.size();
+    gate_.Sent(bytes.size());
   }
-  return idle;  // all sent: acknowledgements wake the thread
+  return o.sent < o.data.size() ? now + BulkGate::kLookUs : idle;
 }
 
-void ClipboardSync::HandleAck(const std::string& payload, uint64_t now) {
+void ClipboardSync::HandleAck(const std::string& payload) {
   auto a = DecodeClipboardAck(payload);
+  if (a && a->bytes == 0 && a->id == announced_id_) settled_count_ = std::max(settled_count_, announced_count_);
   if (!a || !outgoing_ || a->id != outgoing_->id) return;  // a cancelled offer's, late
   Outgoing& o = *outgoing_;
   if (a->bytes > o.sent || a->bytes < o.acked) return;
-  uint64_t at = 0;
-  while (!o.marks.empty() && o.marks.front().first <= a->bytes) {
-    at = o.marks.front().second;
-    o.marks.pop_front();
-  }
-  if (at != 0) o.pacer.OnAck(now, now - at);
   o.acked = a->bytes;
   if (o.acked == o.data.size()) {
     outgoing_.reset();
@@ -583,59 +729,113 @@ void ClipboardSync::HandleAck(const std::string& payload, uint64_t now) {
 
 void ClipboardSync::DropOutgoing(const std::string& reason, bool tell_peer) {
   if (!outgoing_) return;
-  if (tell_peer) send_(kClipboardCancelMessageType, EncodeClipboardCancel({outgoing_->id, true, reason}));
+  if (tell_peer) SendBulk(kClipboardCancelMessageType, EncodeClipboardCancel({outgoing_->id, true, reason}));
   outgoing_.reset();
 }
 
 // ---- pasting side ---------------------------------------------------------
 
+void ClipboardSync::HandleHello(const ClipboardHello& h) {
+  peer_hello_ = h;
+  // (Its hello may come so late that it was taken for an older peer, which is
+  // told of nothing it could not take.)
+  if (settled_count_ != seen_count_ && CanSend(options_.mode)) send_pending_ = true;
+  if (!PeerSpeaks(kClipboardCurrentVersion) || !CanReceive(options_.mode)) return;
+  const auto p = clipboard_->CurrentPromise();
+  if (!p || p->announce() != heard_) return;
+  // This peer's copy is on the clipboard, from before the connection dropped.
+  if (h.current == heard_) {
+    // Written anew, not only taken up again: a clipboard that was asked while
+    // the connection was down and got nothing does not ask a second time.
+    Log("the peer's copy from before can be pasted again");
+    Promise(h.current, p->formats(), p->files());
+  } else if (h.current || h.gone) {
+    // Something else has been copied there since. Off the clipboard with it: what
+    // it has been given already it would hand out for ever.
+    WriteToClipboard({});
+  }
+  // (Neither: the peer's program has been started anew and does not know. What
+  // was pasted once can be pasted again, as from any clipboard.)
+}
+
 void ClipboardSync::HandleAnnounce(const std::string& payload) {
   auto a = DecodeClipboardAnnounce(payload);
   if (!a) return;
   if (!CanReceive(options_.mode)) return;  // nothing of the peer's is pasted here
+  // (Said again after a drop, it may be on the clipboard already.)
+  if ((!peer_announce_ || peer_announce_->id != a->id) && !TakeAnnouncement(*a)) return;
+  heard_ = a->id;
+  // Until this gets there the peer says it again on the next connection.
+  if (PeerSpeaks(kClipboardCurrentVersion)) send_(kClipboardAckMessageType, EncodeClipboardAck({a->id, 0}));
+}
+
+bool ClipboardSync::TakeAnnouncement(const ClipboardAnnounce& a) {
   DropPromise();
-  // The peer copied something newer than what this side was sending it.
+  // The peer copied something newer than what this side was sending it. (What
+  // this side announced can still be had: two copies may have crossed.)
   if (outgoing_) DropOutgoing("superseded", true);
   requests_.clear();
-  announced_id_ = 0;
 
   std::vector<std::string> formats;
-  for (const auto& f : a->formats) {
+  for (const auto& f : a.formats) {
     if (KnownMime(f) && std::find(formats.begin(), formats.end(), f) == formats.end()) formats.push_back(f);
   }
   // Files: placeholders the clipboard points at (not when everything is
   // fetched at once: files only come when pasted).
-  std::vector<std::string> file_paths;
-  if (!a->files.empty() && !options_.fetch_on_announce) {
-    const bool unique_ids = peer_hello_ && peer_hello_->version >= kClipboardUniqueCopyVersion;
-    if (auto paths = files_->OnPeerAnnounce(a->id, a->files, unique_ids)) file_paths = std::move(*paths);
+  ClipboardPromise::Files files;
+  if (!options_.fetch_on_announce) {
+    if (!a.files.empty()) {
+      if (auto paths = files_->OnPeerAnnounce(a.id, a.files, PeerSpeaks(kClipboardUniqueCopyVersion))) {
+        files.count = paths->size();
+        files.paths = std::move(*paths);
+      }
+      std::lock_guard lock(mu_);
+      if (stop_) return false;  // not published because of that, perhaps
+    } else if (a.file_count > 0 && a.file_count <= kMaxCopiedFiles && files_->target()) {
+      files_->OnPeerCount(a.id);
+      files.count = static_cast<size_t>(a.file_count);
+    }
+    if (files.count > 0) files.key = files_->key();
+    files.target = files_->target();
+    if (files.count == 0 && files.target && (!a.files.empty() || a.file_count > 0)) {
+      names_only_ = a.file_count > kMaxCopiedFiles ? static_cast<size_t>(a.file_count) : 0;
+    }
   }
-  if (formats.empty() && file_paths.empty()) return;  // nothing that could be pasted here
-  peer_announce_ = *a;
+  if (!formats.empty() || files.count > 0) Promise(a.id, formats, std::move(files));
+  return true;  // (or there was nothing that could be pasted here)
+}
+
+// Puts what the peer has copied on the clipboard here.
+void ClipboardSync::Promise(uint64_t id, const std::vector<std::string>& formats, ClipboardPromise::Files files) {
+  peer_announce_.emplace();
+  peer_announce_->id = id;
   peer_announce_->formats = formats;
   {
     std::lock_guard lock(hub_->mu);
-    hub_->announce = a->id;
+    hub_->announce = id;
     hub_->results.clear();
+    hub_->list = ClipboardPromise::Hub::List::kNotAsked;
+    hub_->paths.clear();
   }
   eager_ = options_.fetch_on_announce;
   if (!eager_) {
-    auto promise = std::make_shared<ClipboardPromise>(hub_, a->id, formats, file_paths);
+    const uint64_t key = files.key;
+    auto promise = std::make_shared<ClipboardPromise>(hub_, id, formats, std::move(files));
     if (std::optional<int64_t> written = clipboard_->WritePromise(promise)) {
-      seen_count_ = *written;
-      untold_ = send_pending_ = false;
+      seen_count_ = settled_count_ = *written;
+      send_pending_ = false;
       last_synced_.reset();
+      files_->OnClipboard(key);
       return;
     }
     eager_ = true;  // this clipboard cannot keep promises
   }
   // Everything, now.
   eager_content_ = {};
-  for (const auto& f : formats) LocalFetch(a->id, f);
+  for (const auto& f : formats) LocalFetch(id, f);
 }
 
 void ClipboardSync::DropPromise() {
-  files_->Withdraw();
   if (!peer_announce_) return;
   // Nothing half-fetched is written.
   eager_ = false;
@@ -643,6 +843,7 @@ void ClipboardSync::DropPromise() {
   pending_requests_.clear();
   if (incoming_) DropIncoming("superseded", true, "");
   peer_announce_.reset();
+  names_only_.reset();
   {
     std::lock_guard lock(hub_->mu);
     hub_->announce = 0;
@@ -653,8 +854,10 @@ void ClipboardSync::DropPromise() {
 
 void ClipboardSync::LocalFetch(uint64_t announce, const std::string& mime) {
   if (!peer_announce_ || peer_announce_->id != announce) return;  // the promise is void already
-  // Pasting the names of files that could not be offered as files.
-  if (!eager_) files_->NamesPasted();
+  if (names_only_ && !eager_) {
+    files_->target()->OnNamesPasted(*names_only_);
+    names_only_.reset();  // once per copy
+  }
   for (const auto& [id, m] : pending_requests_) {
     if (m == mime) return;  // asked already
   }

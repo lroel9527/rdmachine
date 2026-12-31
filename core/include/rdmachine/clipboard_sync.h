@@ -15,11 +15,13 @@
 // the two sides do not ping-pong. Copied files and folders are announced
 // by name and size and come across when pasted (file_transfer.h); to an
 // older peer only their names go, as text.
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,7 +33,6 @@
 
 #include "rdmachine/clipboard_wire.h"
 #include "rdmachine/file_transfer.h"
-#include "rdmachine/transfer_pacer.h"
 
 namespace rdm {
 
@@ -61,14 +62,27 @@ struct ClipboardContent {
 class ClipboardPromise {
  public:
   struct Hub;  // shared with the ClipboardSync
+  // The peer's copied files, as they appear on this side.
+  struct Files {
+    std::shared_ptr<FileTarget> target;
+    uint64_t key = 0;                // the target's name for the copy
+    size_t count = 0;                // one clipboard item for each
+    std::vector<std::string> paths;  // empty while the peer has only said how many there are
+  };
 
-  ClipboardPromise(std::shared_ptr<Hub> hub, uint64_t announce, std::vector<std::string> formats,
-                   std::vector<std::string> file_paths = {});
+  ClipboardPromise(std::shared_ptr<Hub> hub, uint64_t announce, std::vector<std::string> formats, Files files);
 
+  uint64_t announce() const { return announce_; }
   const std::vector<std::string>& formats() const { return formats_; }  // MIME types
-  // The peer's copied files, as they appear on this side (FileTarget's
-  // paths): put on the clipboard as files; empty when none.
-  const std::vector<std::string>& file_paths() const { return file_paths_; }
+  const Files& files() const { return files_; }
+  const std::vector<std::string>& file_paths() const { return files_.paths; }
+
+  // The path of file `i`, for the clipboard, once there is a file at it
+  // (`there` looks). An application is waiting for the answer: nullopt at once
+  // when the copy cannot be pasted any more, and when a file does not appear
+  // within `wait_ms`, neither it nor any other is waited for again.
+  std::optional<std::string> FilePath(size_t i, const std::function<bool(const std::string&)>& there,
+                                      const std::function<void()>& pump, int wait_ms = 10000);
 
   // Fetches `mime` from the peer and waits for it, calling `pump` every few
   // milliseconds meanwhile (macOS: runs the main run loop, so the
@@ -83,7 +97,8 @@ class ClipboardPromise {
   std::shared_ptr<Hub> hub_;
   uint64_t announce_;
   std::vector<std::string> formats_;
-  std::vector<std::string> file_paths_;
+  Files files_;                   // `paths` under the hub's lock while they are not known
+  std::atomic<uint64_t> waited_us_{0};  // for a file that did not appear, since the last that did
 };
 
 // The system clipboard. Called only from the ClipboardSync's own thread (or
@@ -116,6 +131,26 @@ class Clipboard {
     (void)promise;
     return std::nullopt;
   }
+  // The promise that is on the clipboard now (whichever session wrote it);
+  // null when something else is.
+  virtual std::shared_ptr<ClipboardPromise> CurrentPromise() { return nullptr; }
+
+  // Where the last ClipboardSync with a peer left off. Kept here, because a
+  // clipboard outlives the connections: one that dropped, or moved to another
+  // agent, is followed by a new ClipboardSync, which goes on from there.
+  struct Left {
+    int64_t settled = 0;          // change count of the last content the peer knows of, or need not know of
+    uint64_t announced = 0;       // this side's last copy, as the peer was told of it,
+    int64_t announced_count = 0;  // and its change count
+    uint64_t heard = 0;           // the peer's last copy that this side was told of
+    uint64_t at_us = 0;           // when the connection ended
+  };
+  void Leave(const std::string& peer, const Left& left);
+  std::optional<Left> LeftBy(const std::string& peer) const;
+
+ private:
+  mutable std::mutex left_mu_;
+  std::map<std::string, Left> left_;  // by peer
 };
 
 // Which way the clipboard may go, as the user sets it (NoMachine has the same four).
@@ -139,12 +174,6 @@ class ClipboardSync {
   // example the media connection is not up yet).
   using SendFn = std::function<bool(uint32_t type, std::string_view payload)>;
 
-  // Where one of these left the clipboard.
-  struct Position {
-    int64_t change_count = 0;  // as last seen, or as its own write left it
-    bool untold = false;       // what is there was copied here meanwhile, and the peer never heard of it
-  };
-
   struct Options {
     ClipboardMode mode = ClipboardMode::kBoth;
     // Plain text to and from a peer of an older version, which takes it as
@@ -165,16 +194,6 @@ class ClipboardSync {
     // A peer that has not said hello this long after this side's hello is an
     // older version (plain text only); until then a copy waits.
     int hello_wait_ms = 1500;
-    // Only what is copied from the start on is announced. A session that
-    // moved to another agent began earlier: where its last ClipboardSync left
-    // off (position()), so that a copy made here while it moved, or while it
-    // was at the login window (which shares no clipboard), is not lost.
-    std::optional<Position> go_on_from;
-    // Cumulative count of picture frames skipped for congestion (the
-    // server's rdaccel host knows it); a large paste slows down when it
-    // rises.
-    std::function<uint64_t()> congestion_events;
-    TransferPacer::Options pacer;
     // Microseconds on a monotonic clock; empty = std::chrono::steady_clock
     // (tests drive their own).
     std::function<uint64_t()> clock;
@@ -184,8 +203,9 @@ class ClipboardSync {
     // file_staging_dir first.
     std::shared_ptr<FileTarget> file_target;
     std::string file_staging_dir;
-    // Files' data on the transport's bulk channel and how much of it waits
-    // there (FileTransfer::Options); empty: on `send`, paced.
+    // The transport's bulk channel, below the picture, for files, lists and
+    // whatever is not short, and how much waits there (-1: not known). Empty:
+    // everything goes through `send`.
     SendFn send_bulk;
     std::function<int64_t()> bulk_queued;
   };
@@ -199,14 +219,15 @@ class ClipboardSync {
   // The message types this class takes (route them to OnMessage).
   static bool IsClipboardMessage(uint32_t type);
 
-  // Takes the clipboard's current state as the starting point and starts
-  // the sync thread. Call once.
+  // Takes the clipboard's current state as the starting point (only what is
+  // copied from then on is announced) and starts the sync thread. Soon after
+  // another connection with the same peer it goes on where that one left off:
+  // what was copied here in between, or just before and never got there, is
+  // announced. Call once.
   void Start();
   // Stops and joins the thread. Promises on the clipboard give nothing from
   // then on.
   void Stop();
-  // After Stop(): for the next one, when the session moves (go_on_from).
-  Position position() const { return {seen_count_, untold_}; }
 
   // A clipboard message from the peer. Any thread, never blocks on the
   // clipboard: the work is done on the sync thread.
@@ -223,19 +244,23 @@ class ClipboardSync {
 
   void Run();
   // One round: messages from the peer, the clipboard (if check_clipboard),
-  // then data as the pacer allows. Returns when to come back (steady clock
+  // then data as the bulk channel has room. Returns when to come back (steady clock
   // microseconds).
   uint64_t Step(bool check_clipboard);
-  void Handle(uint32_t type, const std::string& payload, uint64_t now);
+  void Handle(uint32_t type, const std::string& payload);
   // Copying side.
   bool Announce(const ClipboardContent& content);  // false: not connected
-  void HandleRequest(const std::string& payload, uint64_t now);
+  void HandleRequest(const std::string& payload);
   void ServeNextRequest();
-  void HandleAck(const std::string& payload, uint64_t now);
+  void HandleAck(const std::string& payload);
   uint64_t Pump(uint64_t now);
   void DropOutgoing(const std::string& reason, bool tell_peer);
+  bool SendBulk(uint32_t type, std::string_view payload);
   // Pasting side.
+  void HandleHello(const ClipboardHello& h);
   void HandleAnnounce(const std::string& payload);
+  bool TakeAnnouncement(const ClipboardAnnounce& a);  // false: the session ends meanwhile
+  void Promise(uint64_t id, const std::vector<std::string>& formats, ClipboardPromise::Files files);
   void LocalFetch(uint64_t announce, const std::string& mime);  // a promise wants `mime`
   void FinishFetch(const std::string& mime, bool ok, std::string data, const std::string& why);
   void HandleOffer(const std::string& payload);
@@ -247,39 +272,51 @@ class ClipboardSync {
   void WriteToClipboard(const ClipboardContent& content);
   void Log(const std::string& line);
   uint64_t Now() const;
-  // From a promise (any thread): queue a fetch for the sync thread.
+  // From a promise (any thread), for the sync thread: a format is wanted, or
+  // (`mime` empty) the list of the copy's files.
   void PostLocalFetch(uint64_t announce, const std::string& mime);
+  std::string Peer() const { return options_.file_target ? options_.file_target->Peer() : std::string(); }
+  bool PeerSpeaks(int version) const { return peer_hello_ && peer_hello_->version >= version; }
 
   const std::shared_ptr<Clipboard> clipboard_;
   const SendFn send_;
   const Options options_;
 
-  std::mutex mu_;  // guards events_, events_bytes_, overflow_, stop_
+  std::mutex mu_;  // guards events_, events_bytes_, overflow_, stop_, files_wake_
   std::condition_variable wake_;
   std::deque<std::pair<uint32_t, std::string>> events_;
   size_t events_bytes_ = 0;
   bool overflow_ = false;
+  bool files_wake_ = false;  // the file target has work
   bool stop_ = false;
   std::thread thread_;
 
   // Sync thread only.
   int64_t seen_count_ = 0;
+  int64_t settled_count_ = 0;  // Clipboard::Left::settled
   bool send_pending_ = false;  // the local clipboard changed and is not announced yet
-  bool untold_ = false;        // Position::untold
   std::optional<ClipboardContent> last_synced_;  // last content announced or received
+  bool begun_ = false;
   bool hello_sent_ = false;
   uint64_t hello_sent_us_ = 0;
   std::optional<ClipboardHello> peer_hello_;  // nullopt: an older peer (so far)
   uint64_t next_id_ = 0;
-  // Copying side: what was announced, and the peer's requests for it that
-  // wait for the outgoing slot.
+  // Copying side: what was announced (as which change count's content), and the
+  // peer's requests for it that wait for the outgoing slot.
   uint64_t announced_id_ = 0;
+  int64_t announced_count_ = 0;
   ClipboardContent announced_;
+  bool unread_ = false;  // announced on an earlier connection: read when somebody pastes it
   std::deque<ClipboardRequest> requests_;
   std::unique_ptr<Outgoing> outgoing_;
+  BulkGate gate_;
   // Pasting side: the peer's current announcement, the requests sent for it
   // (request id -> MIME type), and what is coming in.
   std::optional<ClipboardAnnounce> peer_announce_;
+  uint64_t heard_ = 0;  // Clipboard::Left::heard
+  // The peer copied files, and here only their names are on the clipboard: how
+  // many there are if that is why, 0 if files cannot be pasted here now.
+  std::optional<size_t> names_only_;
   std::shared_ptr<ClipboardPromise::Hub> hub_;  // shared with promises; lives as long as this
   std::vector<std::pair<uint64_t, std::string>> pending_requests_;
   std::unique_ptr<Incoming> incoming_;

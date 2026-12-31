@@ -119,7 +119,9 @@ static os_log_t Log(void) {
 @interface RDMModel : NSObject
 @property(nonatomic, readonly) dispatch_queue_t queue;
 @property(nonatomic, strong, nullable) NSFileProviderDomain* domain;
+@property(nonatomic, strong, nullable) NSURL* temporaryFolder;  // the domain's, where the system takes files from (tests set it)
 @property(nonatomic, strong, nullable) NSXPCConnection* host;
+@property(nonatomic) BOOL hostTakesCancel;
 @property(nonatomic, strong) NSMutableArray<NSString*>* publishedCopies;  // oldest first
 // Which app connection published each copy: when that app goes away (it
 // quit, crashed or restarted), so do its copies; nothing could fetch them.
@@ -162,6 +164,11 @@ static os_log_t Log(void) {
   _children[NSFileProviderRootContainerItemIdentifier] = [NSMutableArray array];
   _service = [[RDMService alloc] init];
   return self;
+}
+
+- (NSURL*)temporaryFolder {
+  if (_temporaryFolder || !self.domain) return _temporaryFolder;
+  return [[NSFileProviderManager managerForDomain:self.domain] temporaryDirectoryURLWithError:nil];
 }
 
 - (NSFileProviderSyncAnchor)anchor {
@@ -252,6 +259,14 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
   return it;
 }
 
+// After a request for the item was cancelled, on the queue: the app hears of
+// it when it was the last one.
+- (void)tellCancelled:(NSString*)itemID {
+  if (self.fetches[itemID].count || self.partials[itemID].count || !self.hostTakesCancel) return;
+  os_log(Log(), "cancelled %{public}@", itemID);
+  [self.host.remoteObjectProxy cancelItem:itemID];
+}
+
 // Hands on what has arrived of a file to the ranges waiting for it: each
 // whose range is covered (or all, once the file is complete) gets a clone of
 // the file as it is now, with everything that is there from its aligned
@@ -259,8 +274,8 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
 - (void)servePartials:(NSString*)itemID fd:(int)fd available:(unsigned long long)available complete:(BOOL)complete {
   NSMutableArray<RDMPartial*>* waiting = self.partials[itemID];
   RDMItem* item = self.items[itemID];
-  if (!waiting.count || !item || !self.domain || fd < 0) return;
-  NSURL* tmp = [[NSFileProviderManager managerForDomain:self.domain] temporaryDirectoryURLWithError:nil];
+  NSURL* tmp = waiting.count && item && fd >= 0 ? self.temporaryFolder : nil;
+  if (!tmp) return;
   const unsigned long long size = item.size;
   for (RDMPartial* p in [waiting copy]) {
     const unsigned long long align = MAX(p.alignment, 1ULL);
@@ -337,7 +352,10 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
       if (dropped) [m signal];
     });
   };
-  dispatch_sync(m.queue, ^{ m.host = c; });
+  dispatch_sync(m.queue, ^{
+    m.host = c;
+    m.hostTakesCancel = NO;  // until it says so (publish)
+  });
   [c resume];
   os_log(Log(), "the app connected");
   return YES;
@@ -355,6 +373,7 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
       return;
     }
     if (from) [m.publishers setObject:from forKey:copyID];
+    if ([d[@"cancel"] isEqual:@YES]) m.hostTakesCancel = YES;
     if ([m.publishedCopies containsObject:copyID]) {
       // Published again (the app reconnected to a new extension process,
       // or once more): what is known of it stays.
@@ -443,12 +462,11 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
     if (item) [m servePartials:itemID fd:handle.fileDescriptor available:item.size complete:YES];
     NSArray<RDMFetch*>* waiting = m.fetches[itemID];
     [m.fetches removeObjectForKey:itemID];
-    if (!waiting.count || !item || !m.domain) {
+    if (!waiting.count || !item) {
       [handle closeFile];
       return;
     }
-    NSError* error = nil;
-    NSURL* tmp = [[NSFileProviderManager managerForDomain:m.domain] temporaryDirectoryURLWithError:&error];
+    NSURL* tmp = m.temporaryFolder;
     NSURL* dst = [tmp URLByAppendingPathComponent:[NSUUID UUID].UUIDString];
     BOOL ok = NO;
     if (dst) {
@@ -475,7 +493,7 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
     }
     [handle closeFile];
     if (!ok) {
-      os_log_error(Log(), "could not take %{public}@: %{public}@", itemID, error);
+      os_log_error(Log(), "could not take %{public}@", itemID);
       NSError* e = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
       for (RDMFetch* f in waiting) f.completion(nil, nil, e);
       return;
@@ -552,12 +570,40 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
 
 // ---- enumeration ---------------------------------------------------------------
 
+// The system ends an extension that hands over more than 20,000 items at once
+// (FileProvider asserts), and a copied folder may hold more: a piece at a time.
+static const NSUInteger kPiece = 5000;
+
 @interface RDMEnumerator : NSObject <NSFileProviderEnumerator>
 @property(nonatomic, copy) NSString* container;
+// What is being handed over in pieces, as it was when the first one went, and
+// which generation that was.
+@property(nonatomic, strong, nullable) NSArray<RDMItem*>* handing;
+@property(nonatomic) unsigned long long handingGeneration;
 @end
 
 @implementation RDMEnumerator
 - (void)invalidate {}
+
+// The piece of what is being handed over that begins at `from`.
+- (NSArray<RDMItem*>*)pieceFrom:(NSUInteger)from {
+  if (from >= self.handing.count) return @[];
+  return [self.handing subarrayWithRange:NSMakeRange(from, MIN(kPiece, self.handing.count - from))];
+}
+
+// The piece of `items` that `page` stands for; the pages after the first are ours: "piece:<offset>".
+- (void)hand:(NSArray<RDMItem*>*)items to:(id<NSFileProviderEnumerationObserver>)observer page:(NSFileProviderPage)page {
+  NSString* s = page.length < 40 ? [[NSString alloc] initWithData:page encoding:NSUTF8StringEncoding] : nil;
+  const NSUInteger from = [s hasPrefix:@"piece:"] ? (NSUInteger)[s substringFromIndex:6].longLongValue : 0;
+  // (Going on in another enumerator than the one that began: with what there is now.)
+  if (from == 0 || !self.handing) self.handing = items;
+  NSArray* piece = [self pieceFrom:from];
+  const NSUInteger next = from + piece.count;
+  const BOOL more = piece.count > 0 && next < self.handing.count;
+  if (piece.count) [observer didEnumerateItems:piece];
+  if (!more) self.handing = nil;
+  [observer finishEnumeratingUpToPage:more ? [[NSString stringWithFormat:@"piece:%lu", (unsigned long)next] dataUsingEncoding:NSUTF8StringEncoding] : nil];
+}
 
 - (void)enumerateItemsForObserver:(id<NSFileProviderEnumerationObserver>)observer
                    startingAtPage:(NSFileProviderPage)page {
@@ -565,8 +611,7 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
   NSString* container = self.container;
   dispatch_async(m.queue, ^{
     if ([container isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier]) {
-      [observer didEnumerateItems:m.items.allValues];
-      [observer finishEnumeratingUpToPage:nil];
+      [self hand:m.items.allValues to:observer page:page];
       return;
     }
     NSArray* kids = m.children[container];
@@ -575,8 +620,7 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
       for (NSString* k in kids) {
         if (m.items[k]) [items addObject:m.items[k]];
       }
-      [observer didEnumerateItems:items];
-      [observer finishEnumeratingUpToPage:nil];
+      [self hand:items to:observer page:page];
       return;
     }
     RDMItem* item = m.items[container];
@@ -600,8 +644,7 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
       for (NSString* k in m.children[container] ?: @[]) {
         if (m.items[k]) [items addObject:m.items[k]];
       }
-      [observer didEnumerateItems:items];
-      [observer finishEnumeratingUpToPage:nil];
+      [self hand:items to:observer page:page];
     };
     BOOL asked = m.waitingTree[top] != nil;
     if (!asked) m.waitingTree[top] = [NSMutableArray array];
@@ -630,7 +673,11 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
   RDMModel* m = [RDMModel shared];
   NSString* container = self.container;
   dispatch_async(m.queue, ^{
-    const long long since = [m generationOfAnchor:anchor];
+    // An anchor given out between two pieces: "<epoch>:<generation>:<offset>".
+    NSArray* parts = [[[NSString alloc] initWithData:anchor encoding:NSUTF8StringEncoding] componentsSeparatedByString:@":"];
+    const NSUInteger from = parts.count == 3 ? (NSUInteger)[parts[2] longLongValue] : 0;
+    NSData* base = parts.count == 3 ? [[NSString stringWithFormat:@"%@:%@", parts[0], parts[1]] dataUsingEncoding:NSUTF8StringEncoding] : anchor;
+    const long long since = [m generationOfAnchor:base];
     if (since < 0) {
       [observer finishEnumeratingWithError:[NSError errorWithDomain:NSFileProviderErrorDomain
                                                                code:NSFileProviderErrorSyncAnchorExpired
@@ -639,12 +686,30 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
     }
     if ([container isEqualToString:NSFileProviderWorkingSetContainerItemIdentifier] &&
         (unsigned long long)since < m.generation) {
-      NSMutableArray* gone = [NSMutableArray array];
-      for (NSUInteger i = 0; i < m.deleted.count; i++) {
-        if (m.deletedAt[i].longLongValue > since) [gone addObject:m.deleted[i]];
+      if (from == 0) {
+        NSMutableArray* gone = [NSMutableArray array];
+        for (NSUInteger i = 0; i < m.deleted.count; i++) {
+          if (m.deletedAt[i].longLongValue > since) [gone addObject:m.deleted[i]];
+        }
+        if (gone.count) [observer didDeleteItemsWithIdentifiers:gone];
       }
-      if (gone.count) [observer didDeleteItemsWithIdentifiers:gone];
-      [observer didUpdateItems:m.items.allValues];
+      if (from == 0 || !self.handing) {
+        self.handing = m.items.allValues;
+        self.handingGeneration = m.generation;
+      }
+      NSArray* piece = [self pieceFrom:from];
+      const NSUInteger next = from + piece.count;
+      if (piece.count) [observer didUpdateItems:piece];
+      if (piece.count && next < self.handing.count) {
+        NSString* anchorOfNext = [NSString stringWithFormat:@"%@:%lld:%lu", m.epoch, since, (unsigned long)next];
+        [observer finishEnumeratingChangesUpToSyncAnchor:[anchorOfNext dataUsingEncoding:NSUTF8StringEncoding] moreComing:YES];
+        return;
+      }
+      // What changed while the pieces went is for the next round.
+      self.handing = nil;
+      NSString* done = [NSString stringWithFormat:@"%@:%llu", m.epoch, self.handingGeneration];
+      [observer finishEnumeratingChangesUpToSyncAnchor:[done dataUsingEncoding:NSUTF8StringEncoding] moreComing:NO];
+      return;
     }
     [observer finishEnumeratingChangesUpToSyncAnchor:[m anchor] moreComing:NO];
   });
@@ -722,8 +787,10 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
   };
   progress.cancellationHandler = ^{
     dispatch_async(m.queue, ^{
+      const BOOL waited = [m.fetches[itemIdentifier] containsObject:fetch];
       [m.fetches[itemIdentifier] removeObject:fetch];
       fetch.completion(nil, nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+      if (waited) [m tellCancelled:itemIdentifier];
     });
   };
   dispatch_async(m.queue, ^{
@@ -784,9 +851,11 @@ static BOOL InCopy(NSString* ident, NSString* copyID) {
   };
   progress.cancellationHandler = ^{
     dispatch_async(m.queue, ^{
+      const BOOL waited = [m.partials[itemIdentifier] containsObject:part];
       [m.partials[itemIdentifier] removeObject:part];
       part.completion(nil, nil, NSMakeRange(0, 0), 0,
                       [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]);
+      if (waited) [m tellCancelled:itemIdentifier];
     });
   };
   dispatch_async(m.queue, ^{

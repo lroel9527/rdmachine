@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "zstd.h"
+
 namespace rdm {
 namespace {
 
@@ -45,7 +47,12 @@ uint64_t GetLe(std::string_view s, size_t at) {
 
 }  // namespace
 
-std::string EncodeClipboardHello(const ClipboardHello& h) { return json{{"version", h.version}}.dump(); }
+std::string EncodeClipboardHello(const ClipboardHello& h) {
+  json j{{"version", h.version}};
+  if (h.current) j["current"] = h.current;
+  if (h.gone) j["gone"] = h.gone;
+  return j.dump();
+}
 
 std::optional<ClipboardHello> DecodeClipboardHello(std::string_view payload) {
   const json j = Parse(payload);
@@ -53,12 +60,15 @@ std::optional<ClipboardHello> DecodeClipboardHello(std::string_view payload) {
   ClipboardHello h;
   h.version = 0;
   if (!Get(j, "version", &h.version) || h.version < 1) return std::nullopt;
+  Get(j, "current", &h.current);
+  Get(j, "gone", &h.gone);
   return h;
 }
 
 std::string EncodeClipboardAnnounce(const ClipboardAnnounce& a) {
   json j{{"id", a.id}, {"formats", a.formats}};
   if (!a.files.empty()) j["files"] = json::parse(EncodeFileEntries(a.files));
+  if (a.file_count) j["count"] = a.file_count;
   return j.dump();
 }
 
@@ -76,9 +86,33 @@ std::optional<ClipboardAnnounce> DecodeClipboardAnnounce(std::string_view payloa
   }
   if (auto it = j.find("files"); it != j.end()) {
     // Malformed files are dropped, the rest of the announcement stays.
-    if (auto files = DecodeFileEntries(it->dump(), /*names_only=*/true, kMaxAnnouncedFiles)) a.files = std::move(*files);
+    if (auto files = DecodeFileEntries(it->dump(), /*names_only=*/true, kMaxCopiedFiles)) a.files = std::move(*files);
   }
+  Get(j, "count", &a.file_count);
   return a;
+}
+
+std::string PackClipboardMessage(uint32_t type, std::string_view payload) {
+  if (payload.size() > kMaxUnpackedBytes) return {};
+  std::string s(4 + ZSTD_compressBound(payload.size()), '\0');
+  for (int i = 0; i < 4; ++i) s[static_cast<size_t>(i)] = static_cast<char>((type >> (8 * i)) & 0xFF);
+  const size_t n = ZSTD_compress(s.data() + 4, s.size() - 4, payload.data(), payload.size(), 3);
+  if (ZSTD_isError(n)) return {};
+  s.resize(4 + n);
+  return s;
+}
+
+std::optional<UnpackedMessage> UnpackClipboardMessage(std::string_view payload) {
+  if (payload.size() < 5) return std::nullopt;
+  UnpackedMessage m;
+  for (size_t i = 0; i < 4; ++i) m.type |= static_cast<uint32_t>(static_cast<unsigned char>(payload[i])) << (8 * i);
+  payload.remove_prefix(4);
+  const unsigned long long size = ZSTD_getFrameContentSize(payload.data(), payload.size());
+  if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > kMaxUnpackedBytes) return std::nullopt;
+  m.payload.resize(static_cast<size_t>(size));
+  const size_t n = ZSTD_decompress(m.payload.data(), m.payload.size(), payload.data(), payload.size());
+  if (ZSTD_isError(n) || n != size) return std::nullopt;
+  return m;
 }
 
 std::string EncodeClipboardRequest(const ClipboardRequest& r) {

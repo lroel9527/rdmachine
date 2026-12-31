@@ -72,8 +72,10 @@ bool ServerRuntime::StartLocked(const ServerSettings& saved, std::string* error)
   mo.pam_service = options_.pam_service;
   mo.login_window = options_.login_window;
   mo.inject_input = !s.view_only;
-  // No one's clipboard at the login window.
-  mo.clipboard = options_.login_window ? nullptr : SystemClipboard();
+  // No one's clipboard at the login window. Kept across settings changes: it
+  // knows what the client was told of (ClipboardSync goes on from there).
+  if (!options_.login_window && !clipboard_) clipboard_ = SystemClipboard();
+  mo.clipboard = clipboard_;
   mo.clipboard_mode = s.clipboard_mode;
   // Files the client copies, pasted in Finder here (not at the login window).
   if (!options_.login_window) {

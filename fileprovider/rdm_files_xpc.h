@@ -14,9 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Exported by the extension.
 @protocol RDMFilesExtension
-// Replaces what is on offer: {"copy":"c3","items":[entries]} (file_transfer.h's
-// entry JSON, a name each). The reply comes once the system was told; nil
-// error = fine.
+// One more copy is on offer: {"copy":"c3","items":[entries],"cancel":true}
+// (file_transfer.h's entry JSON, a name each; "cancel": the app has
+// cancelItem). The reply comes once the system was told; nil error = fine.
 - (void)publish:(NSData*)json reply:(void (^)(NSString* _Nullable error))reply;
 - (void)withdrawCopy:(NSString*)copyID;
 // A top-level folder's whole tree: {"item":"c3/0","entries":[...]} (the item
@@ -37,6 +37,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)listItem:(NSString*)topItemID;
 // The content of a file is needed (any item identifier inside a copy).
 - (void)fetchItem:(NSString*)itemID;
+// Nobody waits for it any more (Finder's copy was cancelled). Only to an app
+// that said "cancel" when it published: a call that the other side does not
+// know ends the connection.
+- (void)cancelItem:(NSString*)itemID;
 @end
 
 NS_ASSUME_NONNULL_END

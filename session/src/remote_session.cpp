@@ -200,7 +200,6 @@ std::unique_ptr<RemoteSession::Picture> RemoteSession::Connect(const SessionRead
     ClipboardSync::Options so;
     so.mode = options_.clipboard_mode;
     so.fetch_on_announce = options_.clipboard_fetch_on_announce;
-    so.go_on_from = clipboard_left_;
     so.log = options_.log;
     so.file_target = options_.file_target;
     so.file_staging_dir = options_.file_staging_dir;
@@ -265,10 +264,6 @@ void RemoteSession::TakeDown() {
     // What it still had for the application goes with it.
     std::lock_guard gate(gate_mu_);
     if (told_ == old.get()) told_ = nullptr;
-  }
-  if (old->clipboard) {
-    old->StopClipboard();
-    clipboard_left_ = old->clipboard->position();
   }
 }
 

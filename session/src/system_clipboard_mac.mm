@@ -85,37 +85,38 @@ NSPasteboardType TypeOf(const std::string& mime) {
 
 @end
 
-// The peer's copied file as it appears here (a File Provider placeholder):
-// its URL is given once the placeholder exists, which takes a moment after
-// it was published.
+// The peer's copied file as it appears here (a File Provider placeholder): its URL, once the placeholder
+// exists. How long that is waited for, and that a copy which cannot be pasted any more is not waited for at
+// all, is ClipboardPromise's business.
 @interface RDMFileURLProvider : NSObject <NSPasteboardItemDataProvider>
-- (instancetype)initWithPath:(NSString*)path;
+- (instancetype)initWithPromise:(std::shared_ptr<rdm::ClipboardPromise>)promise index:(size_t)index;
 @end
 
 @implementation RDMFileURLProvider {
-  NSString* _path;
+  std::shared_ptr<rdm::ClipboardPromise> _promise;
+  size_t _index;
 }
 
-- (instancetype)initWithPath:(NSString*)path {
+- (instancetype)initWithPromise:(std::shared_ptr<rdm::ClipboardPromise>)promise index:(size_t)index {
   if (!(self = [super init])) return nil;
-  _path = [path copy];
+  _promise = std::move(promise);
+  _index = index;
   return self;
 }
 
 - (void)pasteboard:(NSPasteboard*)pb item:(NSPasteboardItem*)item provideDataForType:(NSPasteboardType)type {
-  NSDate* until = [NSDate dateWithTimeIntervalSinceNow:10];
-  NSString* parent = _path.stringByDeletingLastPathComponent;
-  while (![NSFileManager.defaultManager fileExistsAtPath:_path] && [until timeIntervalSinceNow] > 0) {
+  std::function<void()> pump;
+  if (NSThread.isMainThread) pump = [] { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false); };
+  auto there = [](const std::string& path) {
+    NSString* p = rdm::NS(path);
+    if ([NSFileManager.defaultManager fileExistsAtPath:p]) return true;
     // A File Provider folder shows what is in it only once it is listed.
-    [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent error:nil];
-    if ([NSFileManager.defaultManager fileExistsAtPath:_path]) break;
-    if (NSThread.isMainThread) {
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
-    } else {
-      usleep(20000);
-    }
+    [NSFileManager.defaultManager contentsOfDirectoryAtPath:p.stringByDeletingLastPathComponent error:nil];
+    return static_cast<bool>([NSFileManager.defaultManager fileExistsAtPath:p]);
+  };
+  if (auto path = _promise->FilePath(_index, there, pump)) {
+    [item setString:[NSURL fileURLWithPath:rdm::NS(*path)].absoluteString forType:type];
   }
-  [item setString:[NSURL fileURLWithPath:_path].absoluteString forType:type];
 }
 
 @end
@@ -204,7 +205,8 @@ class MacClipboard : public Clipboard {
         if (NSPasteboardType t = TypeOf(mime)) [formats addObject:t];
         if (mime == kMimePng) [formats addObject:NSPasteboardTypeTIFF];
       }
-      if (formats.count == 0 && promise->file_paths().empty()) return std::nullopt;
+      const size_t files = promise->files().count;
+      if (formats.count == 0 && files == 0) return std::nullopt;
       NSMutableArray* providers = [NSMutableArray array];
       NSMutableArray<NSPasteboardItem*>* items = [NSMutableArray array];
       if (formats.count > 0) {
@@ -216,8 +218,8 @@ class MacClipboard : public Clipboard {
       }
       // One item per file, as Finder puts them (the first one also carries
       // the formats above).
-      for (size_t i = 0; i < promise->file_paths().size(); ++i) {
-        RDMFileURLProvider* provider = [[RDMFileURLProvider alloc] initWithPath:NS(promise->file_paths()[i])];
+      for (size_t i = 0; i < files; ++i) {
+        RDMFileURLProvider* provider = [[RDMFileURLProvider alloc] initWithPromise:promise index:i];
         NSPasteboardItem* item = i == 0 && items.count > 0 ? items[0] : [[NSPasteboardItem alloc] init];
         if (![item setDataProvider:provider forTypes:@[ NSPasteboardTypeFileURL ]]) return std::nullopt;
         [providers addObject:provider];
@@ -226,14 +228,24 @@ class MacClipboard : public Clipboard {
       // Only on this computer: Universal Clipboard would otherwise read
       // the promise at once, fetching what nobody pasted.
       const NSInteger count = [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-      if (![pb writeObjects:items]) return std::nullopt;
       {
-        // One clipboard may serve several sessions, each on its own thread.
+        // One clipboard may serve several sessions, each on its own thread:
+        // known as ours before there is anything in it that another could read.
         std::lock_guard lock(provider_mu_);
         providers_ = providers;  // kept until the next promise
+        promise_ = promise;
+        promise_count_ = static_cast<int64_t>(count);
       }
-      promise_count_ = static_cast<int64_t>(count);
+      if (![pb writeObjects:items]) return std::nullopt;
       return static_cast<int64_t>(count);
+    }
+  }
+
+  std::shared_ptr<ClipboardPromise> CurrentPromise() override {
+    @autoreleasepool {
+      const int64_t count = static_cast<int64_t>(Board().changeCount);
+      std::lock_guard lock(provider_mu_);
+      return count == promise_count_.load() ? promise_ : nullptr;
     }
   }
 
@@ -247,6 +259,7 @@ class MacClipboard : public Clipboard {
   std::atomic<int64_t> promise_count_{-1};  // the change count of our promise on the pasteboard
   std::mutex provider_mu_;
   NSArray* providers_ = nil;
+  std::shared_ptr<ClipboardPromise> promise_;
 };
 
 }  // namespace

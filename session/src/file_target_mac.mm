@@ -5,11 +5,18 @@
 #import <FileProvider/FileProvider.h>
 #import <Foundation/Foundation.h>
 
+#include <time.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <limits>
 #include <map>
 #include <mutex>
-#include <set>
+#include <utility>
 
 #include "rdm_files_xpc.h"
+#include "rdmachine/paste_book.h"
 #include "rdmachine/session/file_progress.h"
 #include "rdmachine/session/system_files.h"
 
@@ -38,337 +45,252 @@ bool HasExtension() {
 
 }  // namespace
 
-// Everything shared by the process's sessions: the domain, the connection to
-// the extension and what is on offer. Guarded by `mu`.
+// The process's end of the connection to the extension: what it asks goes into the book.
 @interface RDMFilesHub : NSObject <RDMFilesHost>
 + (instancetype)shared;
 @end
 
 namespace rdm {
 
+// One session's (one peer's) hold on the hub. What is pasted and in which state is in core's PasteBook, which
+// the process's sessions share.
 class MacFileTarget : public FileTarget {
  public:
-  explicit MacFileTarget(std::string peer) : peer(std::move(peer)) {}
-  ~MacFileTarget() override;
+  explicit MacFileTarget(std::string peer) : peer_(std::move(peer)) {}
+  std::string Peer() const override { return peer_; }
   void SetRequester(FileRequester* requester) override;
   void DropRequester(FileRequester* requester) override;
-  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items) override;
-  void Withdraw(uint64_t announce) override;
-  void OnNamesPasted() override;
+  std::vector<PasteWork> TakeWork(FileRequester* requester) override;
+  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items,
+                                                  const std::atomic<bool>& ending) override;
+  void OnClipboard(uint64_t announce) override;
+  bool Offered(uint64_t announce) override;
+  void OnNamesPasted(size_t too_many) override;
   void OnList(uint64_t announce, uint32_t item, const std::vector<FileEntry>& entries, const std::string& error) override;
   void OnFileStarted(uint64_t announce, uint32_t item, const FileEntry& entry, const std::string& local_path) override;
   void OnProgress(uint64_t announce, uint32_t item, const std::string& path, uint64_t bytes) override;
   void OnFileReady(uint64_t announce, uint32_t item, const FileEntry& entry, const std::string& local_path) override;
   void OnItemDone(uint64_t announce, uint32_t item, const std::string& error) override;
 
-  const std::string peer;
-  FileRequester* requester = nullptr;  // under the hub's lock
+ private:
+  const std::string peer_;
 };
 
 }  // namespace rdm
 
 namespace {
 
-// A copy that is no longer on the clipboard and has nothing under way stays
-// this long (Finder may still ask for more of it), then goes.
-constexpr double kLingerSeconds = 60;
-// A fetch cut short by a dropped connection waits this long for the session
-// to come back (the client reconnects within a minute).
-constexpr double kOrphanSeconds = 90;
 // The prompt to turn RDMachine on comes at most this often.
 constexpr double kPromptEverySeconds = 600;
 
-// One copy of the peer's that the extension shows (its folder "c<time>-<n>").
-struct Copy {
-  std::string id;
-  uint64_t announce = 0;
-  std::string peer;
-  rdm::MacFileTarget* target = nullptr;  // who published it (null: gone)
-  rdm::FileRequester* fetcher = nullptr;  // who fetches its items (null: no one now)
-  std::vector<rdm::FileEntry> items;
-  NSData* json = nil;  // what was published (again after the extension restarts)
-  bool on_clipboard = true;
-  std::set<std::string> requested;            // files the extension waits for
-  std::map<std::string, std::string> ready;   // files that arrived first
-  // Files on their way: where they are written and how much is there.
-  std::map<std::string, std::pair<std::string, uint64_t>> growing;
-  std::set<uint32_t> active;  // items being fetched
-  // For the receive progress: per item being fetched, its size and how much
-  // of each of its files is here; a folder's size once its tree is known.
-  struct Receive {
-    uint64_t total = 0;  // 0: not known yet
-    std::map<std::string, uint64_t> files;
-  };
-  std::map<uint32_t, Receive> receiving;
-  std::map<uint32_t, uint64_t> tree_bytes;
-  CFAbsoluteTime last_used = 0;
-  uint64_t timer = 0;  // the pending linger or orphan check (a newer one replaces it)
-
-  bool Busy() const { return !requested.empty() || !active.empty(); }
-};
-
-struct Hub {
-  std::mutex mu;
-  NSXPCConnection* conn = nil;
-  NSURL* root = nil;
-  NSFileProviderDomain* domain = nil;
-  std::map<std::string, Copy> copies;            // by copy id
-  std::map<uint64_t, std::string> by_announce;   // announce -> copy id
-  std::set<rdm::MacFileTarget*> targets;
-  uint64_t counter = 0, timers = 0;
-  // After a failed connection (RDMachine turned off in System Settings), no
-  // new try for a while: each try may wait seconds on the clipboard's thread.
-  NSDate* retry_after = nil;
-  std::string last_error;
-  CFAbsoluteTime prompted = 0;
-  // Receive progress: a notification is on its way; the speed estimate.
-  bool progress_posting = false;
-  uint64_t rate_bytes = 0;
-  CFAbsoluteTime rate_at = 0;
-  double rate = 0;
-};
-
-Hub& TheHub() {
-  static Hub* h = new Hub;
-  return *h;
-}
-
-std::string ItemId(const std::string& copy_id, uint32_t item, const std::string& path = {}) {
-  std::string id = copy_id + "/" + std::to_string(item);
-  if (!path.empty()) id += "/" + path;
-  return id;
-}
-
-// "c3/0/sub/a.txt" -> ("c3", 0); false if malformed.
-bool ParseItemId(const std::string& id, std::string* copy_id, uint32_t* item) {
-  const size_t a = id.find('/');
-  if (a == std::string::npos) return false;
-  const size_t b = id.find('/', a + 1);
-  const std::string idx = id.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
-  if (idx.empty() || idx.size() > 9 || idx.find_first_not_of("0123456789") != std::string::npos) return false;
-  *copy_id = id.substr(0, a);
-  *item = static_cast<uint32_t>(std::stoul(idx));
-  return true;
-}
-
-Copy* ByAnnounce(Hub& h, uint64_t announce) {
-  auto it = h.by_announce.find(announce);
-  if (it == h.by_announce.end()) return nullptr;
-  auto c = h.copies.find(it->second);
-  return c == h.copies.end() ? nullptr : &c->second;
-}
+// Seconds that this Mac was awake: whoever waits has had that long to be served.
+double Now() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9; }
 
 id<RDMFilesExtension> Proxy(NSXPCConnection* c) {
   return [c remoteObjectProxyWithErrorHandler:^(NSError* e) { Log("the extension did not answer: " + Std(e.localizedDescription)); }];
 }
 
-// Waits for an asynchronous call (the clipboard's thread; never the main
-// thread, where the answers may need to arrive).
-bool Wait(void (^start)(dispatch_semaphore_t)) {
+// Shared by the process's sessions: the book of what is pasted, the domain and the connection to the
+// extension. `mu` is held for work in memory only, never while an answer, a folder on disk or a long list is
+// waited for: Finder's requests, the clipboards' threads and now and then a main thread take it.
+struct Hub : rdm::PasteBook::Outlet {
+  std::mutex mu;
+  rdm::PasteBook book{this};
+  NSXPCConnection* conn = nil;
+  NSURL* root = nil;
+  NSFileProviderDomain* domain = nil;
+  std::map<std::string, NSData*> published;  // by copy, for an extension process that starts anew
+  uint64_t counter = 0;
+  // After a failed connection (RDMachine turned off in System Settings), no
+  // new try for a while: each try may wait seconds on the clipboard's thread.
+  double retry_after = 0;
+  std::string last_error;
+  double prompted = 0;
+  // The next planned look at the book (one that was planned for later gives way).
+  double check_at = std::numeric_limits<double>::infinity();
+  // Left for after the lock: staged folders to remove; the system holds back from files that failed for want
+  // of a connection until it is told that there is one again.
+  std::vector<uint64_t> doomed;
+  bool held_back = false;
+  // One attempt to connect at a time; taken before `mu`, never by a main thread.
+  std::timed_mutex connecting;
+  // Tests bring a connection of their own (none is made) and say where fetched items are.
+  bool tests = false;
+  std::string staging;
+
+  // PasteBook::Outlet: messages to the extension, which nobody waits for.
+  bool FileHere(const std::string& item, const std::string& path) override {
+    if (!conn) return true;  // its process has gone, and whoever waited with it
+    NSFileHandle* fh = [NSFileHandle fileHandleForReadingAtPath:NS(path)];
+    if (fh) [Proxy(conn) fileReady:NS(item) handle:fh];
+    return fh != nil;
+  }
+  void FileGrowing(const std::string& item, const std::string& path, uint64_t bytes) override {
+    NSFileHandle* fh = conn ? [NSFileHandle fileHandleForReadingAtPath:NS(path)] : nil;
+    if (!fh) return;
+    [Proxy(conn) fileGrowing:NS(item) handle:fh];
+    if (bytes > 0) [Proxy(conn) progress:NS(item) bytes:bytes];
+  }
+  void FileProgress(const std::string& item, uint64_t bytes) override {
+    if (conn) [Proxy(conn) progress:NS(item) bytes:bytes];
+  }
+  void FileFailed(const std::string& item, const std::string& why) override {
+    held_back = true;
+    if (conn) [Proxy(conn) itemFailed:NS(item) reason:NS(why)];
+  }
+  void TreeFailed(const std::string& top, const std::string& why) override {
+    held_back = true;
+    NSDictionary* d = @{@"item" : NS(top), @"error" : NS(why)};
+    if (conn) [Proxy(conn) setTree:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil]];
+  }
+  void CopyGone(const std::string& copy, uint64_t announce) override {
+    if (conn) [Proxy(conn) withdrawCopy:NS(copy)];
+    published.erase(copy);
+    doomed.push_back(announce);
+  }
+};
+
+Hub& TheHub() {
+  static Hub* h = [] {
+    Hub* made = new Hub;
+    made->book.set_log([](const std::string& line) { Log(line); });
+    return made;
+  }();
+  return *h;
+}
+
+// What a main thread wants to know: what the menu bar shows, and whether a copy can still be pasted. Apart,
+// so that it never waits for the hub. Taken after the hub's lock, for a few words at a time.
+struct Shown {
+  std::mutex mu;
+  rdm::PasteBook::Receiving now;
+  std::map<uint64_t, double> offered;  // PasteBook::Offered
+  bool posting = false;  // a notification is on its way
+  uint64_t rate_bytes = 0;
+  double rate_at = 0, rate = 0;
+};
+Shown& TheShown() {
+  static Shown* s = new Shown;
+  return *s;
+}
+
+// The hub, for one piece of work under its lock, and after it what must not be done under it.
+class InHub {
+ public:
+  InHub() : lock_(TheHub().mu) {}
+  ~InHub() {
+    Hub& h = TheHub();
+    Plan(h);
+    Show(h.book.InProgress(), h.book.Offered());  // under the lock: what is shown last is what is so
+    std::vector<uint64_t> doomed = std::exchange(h.doomed, {});
+    const std::string staging = h.staging;
+    lock_.unlock();
+    if (doomed.empty()) return;
+    // (A folder of many files takes seconds.)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      for (uint64_t a : doomed) rdm::RemoveStagedCopy(staging.empty() ? rdm::FileStagingDir() : staging, a);
+    });
+  }
+  Hub* operator->() { return &TheHub(); }
+
+ private:
+  static void Plan(Hub& h) {
+    const double at = h.book.NextCheck();
+    if (at >= h.check_at) return;  // that look finds nothing to do and plans anew
+    h.check_at = at;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(std::max(0.0, at - Now()) * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                     InHub g;
+                     if (g->check_at != at) return;
+                     g->check_at = std::numeric_limits<double>::infinity();
+                     g->book.Check(Now());
+                   });
+  }
+  static void Show(const rdm::PasteBook::Receiving& now, std::map<uint64_t, double> offered) {
+    Shown& s = TheShown();
+    std::lock_guard lock(s.mu);
+    s.offered.swap(offered);
+    if (now.items == s.now.items && now.bytes == s.now.bytes && now.total == s.now.total) return;
+    s.now = now;
+    if (s.posting) return;
+    s.posting = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      {
+        std::lock_guard l(TheShown().mu);
+        TheShown().posting = false;
+      }
+      [NSNotificationCenter.defaultCenter postNotificationName:@(rdm::kFileReceiveChangedNotification) object:nil];
+    });
+  }
+  std::unique_lock<std::mutex> lock_;
+};
+
+// Waits for an asynchronous call (a clipboard's thread, with no lock of the hub's but `connecting`); not longer
+// than needed when the session ends meanwhile. False: there is no answer, and it may still come: what the call
+// writes its answer to must not be looked at.
+bool Wait(const std::atomic<bool>& ending, void (^start)(dispatch_semaphore_t)) {
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
   start(sem);
-  return dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWaitSeconds * NSEC_PER_SEC))) == 0;
-}
-
-// ---- keeping copies --------------------------------------------------------------
-
-void Check(const std::string& copy_id, uint64_t timer);
-void NoteProgress(Hub& h);
-
-// Comes back to the copy after `seconds` (replacing an earlier check).
-void Schedule(Hub& h, Copy& c, double seconds) {
-  const uint64_t timer = ++h.timers;
-  c.timer = timer;
-  const std::string id = c.id;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
-                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ Check(id, timer); });
-}
-
-// The extension no longer shows the copy and what was fetched for it goes.
-void Retire(Hub& h, const std::string& copy_id) {
-  auto it = h.copies.find(copy_id);
-  if (it == h.copies.end()) return;
-  Copy& c = it->second;
-  if (h.conn) {
-    [Proxy(h.conn) withdrawCopy:NS(c.id)];
-    for (const auto& id : c.requested) [Proxy(h.conn) itemFailed:NS(id) reason:@"no longer on offer"];
+  for (int i = 0; i < kWaitSeconds * 20; ++i) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 20))) == 0) return true;
+    if (ending) return false;
   }
-  rdm::RemoveStagedCopy(rdm::FileStagingDir(), c.announce);
-  h.by_announce.erase(c.announce);
-  const bool receiving = !c.receiving.empty();
-  h.copies.erase(it);
-  if (receiving) NoteProgress(h);
-}
-
-// After something changed: a copy off the clipboard with nothing under way
-// lingers a while, then goes.
-void Settle(Hub& h, Copy& c) {
-  if (c.on_clipboard || c.Busy()) return;
-  Schedule(h, c, kLingerSeconds);
-}
-
-// Everything the extension waits for of the copy fails.
-void FailAll(Hub& h, Copy& c, NSString* reason) {
-  if (h.conn) {
-    for (const auto& id : c.requested) [Proxy(h.conn) itemFailed:NS(id) reason:reason];
-  }
-  c.requested.clear();
-  c.active.clear();
-  c.receiving.clear();
-  NoteProgress(h);
-}
-
-void Check(const std::string& copy_id, uint64_t timer) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  auto it = h.copies.find(copy_id);
-  if (it == h.copies.end() || it->second.timer != timer) return;
-  Copy& c = it->second;
-  if (c.Busy() && !c.fetcher) {
-    // Cut short, and no session came back for it.
-    Log("gave up fetching " + c.id + ": not connected");
-    FailAll(h, c, @"RDMachine is not connected");
-    c.on_clipboard = false;
-  }
-  if (c.on_clipboard || c.Busy()) return;
-  if (CFAbsoluteTimeGetCurrent() - c.last_used < kLingerSeconds - 1) {
-    Schedule(h, c, kLingerSeconds);
-    return;
-  }
-  Retire(h, copy_id);
-}
-
-std::string NameOf(const Copy& c, uint32_t item) { return item < c.items.size() ? c.items[item].path : std::string(); }
-
-// The receive progress changed: the apps hear of it (a few times a second
-// at most). With the lock held.
-void NoteProgress(Hub& h) {
-  if (h.progress_posting) return;
-  h.progress_posting = true;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    {
-      Hub& hh = TheHub();
-      std::lock_guard lock(hh.mu);
-      hh.progress_posting = false;
-    }
-    [NSNotificationCenter.defaultCenter postNotificationName:@(rdm::kFileReceiveChangedNotification) object:nil];
-  });
-}
-
-// An item of the copy is being fetched now (counted in the progress).
-void StartReceiving(Hub& h, Copy& c, uint32_t item) {
-  if (c.receiving.count(item) || item >= c.items.size()) return;
-  Copy::Receive& r = c.receiving[item];
-  const rdm::FileEntry& e = c.items[item];
-  if (e.kind == rdm::FileKind::kFile) {
-    r.total = e.size;
-  } else if (auto t = c.tree_bytes.find(item); t != c.tree_bytes.end()) {
-    r.total = t->second;
-  }
-  NoteProgress(h);
-}
-
-// How much of a file of the item is here.
-void Received(Hub& h, Copy& c, uint32_t item, const std::string& path, uint64_t bytes) {
-  auto it = c.receiving.find(item);
-  if (it == c.receiving.end()) return;
-  it->second.files[path] = bytes;
-  NoteProgress(h);
-}
-
-// Asks `r` for what the copy waits for (a session that came back, or took
-// over): each item once; it goes on where the last one stopped.
-void Resume(Copy& c, rdm::FileRequester* r) {
-  c.fetcher = r;
-  std::set<uint32_t> items = c.active;
-  for (const auto& id : c.requested) {
-    std::string copy_id;
-    uint32_t item = 0;
-    if (ParseItemId(id, &copy_id, &item)) items.insert(item);
-  }
-  for (uint32_t item : items) {
-    c.active.insert(item);
-    StartReceiving(TheHub(), c, item);
-    r->RequestFileFetch(c.announce, item, NameOf(c, item));
-  }
-  if (!items.empty()) Log("going on with " + c.id + " in the new session");
-}
-
-// A requester of `peer`'s that can fetch, if any (the copy's own target's first).
-rdm::FileRequester* RequesterFor(Hub& h, const Copy& c) {
-  if (c.target && c.target->requester) return c.target->requester;
-  for (rdm::MacFileTarget* t : h.targets) {
-    if (t->requester && t->peer == c.peer) return t->requester;
-  }
-  return nullptr;
-}
-
-// Copies without a fetcher that `t`'s new requester can take.
-void Adopt(Hub& h, rdm::MacFileTarget* t) {
-  if (!t->requester) return;
-  for (auto& [id, c] : h.copies) {
-    if (c.fetcher || c.peer != t->peer) continue;
-    if (!c.target) c.target = t;
-    if (c.Busy()) Resume(c, t->requester);
-  }
+  return false;
 }
 
 // ---- the prompt ---------------------------------------------------------------------
 
-// RDMachine is turned off in System Settings, and an application just pasted
-// the peer's file names instead of the files: say how to turn it on.
-void Prompt() {
+void Prompt(NSString* title, NSString* text, bool settings) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     CFOptionFlags response = 0;
-    CFUserNotificationDisplayAlert(
-        0, kCFUserNotificationNoteAlertLevel, nullptr, nullptr, nullptr, CFSTR("要粘贴文件，请先打开 RDMachine"),
-        (__bridge CFStringRef) @"另一台 Mac 复制的是文件，这台 Mac 上还不能粘贴文件，所以只粘贴了文件名。\n\n"
-                                @"在“系统设置 → 通用 → 登录项与扩展”里打开 RDMachine（在“文件提供程序”下面），"
-                                @"之后在另一台 Mac 上重新复制一次，就能粘贴文件了。只需要打开一次。",
-        CFSTR("打开设置"), CFSTR("以后再说"), nullptr, &response);
-    if ((response & 0x3) == kCFUserNotificationDefaultResponse) {
-      {
-        // Try again at the next copy, not after the usual back-off.
-        Hub& h = TheHub();
-        std::lock_guard lock(h.mu);
-        h.retry_after = nil;
-      }
-      NSURL* u = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.LoginItems-Settings.extension"];
-      dispatch_async(dispatch_get_main_queue(), ^{ [NSWorkspace.sharedWorkspace openURL:u]; });
-    }
+    CFUserNotificationDisplayAlert(0, kCFUserNotificationNoteAlertLevel, nullptr, nullptr, nullptr, (__bridge CFStringRef)title,
+                                   (__bridge CFStringRef)text, settings ? CFSTR("打开设置") : CFSTR("好"),
+                                   settings ? CFSTR("以后再说") : nullptr, nullptr, &response);
+    if (!settings || (response & 0x3) != kCFUserNotificationDefaultResponse) return;
+    InHub()->retry_after = 0;  // try again at the next copy, not after the usual back-off
+    NSURL* u = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.LoginItems-Settings.extension"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSWorkspace.sharedWorkspace openURL:u]; });
   });
 }
 
 // ---- the extension ------------------------------------------------------------------
 
-// Adds the domain and connects to the extension. With the lock held.
-bool ConnectOnce(Hub& h, std::string* error);
+NSXPCConnection* Connect(const std::atomic<bool>& ending, std::string* error);
 
-bool Connect(Hub& h, std::string* error) {
-  if (h.conn) return true;
-  if (h.retry_after && h.retry_after.timeIntervalSinceNow > 0) {
-    *error = h.last_error;
-    return false;
-  }
-  if (ConnectOnce(h, error)) {
-    h.retry_after = nil;
-    h.last_error.clear();
-    // A new extension process knows nothing: show the copies again.
-    for (auto& [id, c] : h.copies) {
-      [Proxy(h.conn) publish:c.json reply:^(NSString*){}];
+// Takes a connection to the extension's service into use.
+void Use(NSXPCConnection* conn) {
+  conn.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RDMFilesExtension)];
+  conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RDMFilesHost)];
+  conn.exportedObject = [RDMFilesHub shared];
+  __weak NSXPCConnection* weak = conn;
+  auto lost = ^{
+    {
+      InHub h;
+      if (h->conn != weak) return;
+      h->conn = nil;
+      h->book.NobodyWaits();
+      if (h->published.empty()) return;
     }
-    return true;
-  }
-  h.last_error = *error;
-  h.retry_after = [NSDate dateWithTimeIntervalSinceNow:30];
-  return false;
+    // The copies are shown again by a new process of the extension, not only when the peer copies next.
+    Log("the extension has gone; connecting again");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      static const std::atomic<bool> never{false};
+      std::string error;
+      Connect(never, &error);
+    });
+  };
+  conn.invalidationHandler = lost;
+  conn.interruptionHandler = lost;
+  [conn resume];
 }
 
-bool ConnectOnce(Hub& h, std::string* error) {
-  if (!h.domain) {
+// Adds the domain and connects to the extension.
+NSXPCConnection* ConnectOnce(const std::atomic<bool>& ending, NSFileProviderDomain* __strong* domain, NSURL* __strong* root,
+                             std::string* error) {
+  __block NSError* err = nil;
+  if (!*domain) {
     NSFileProviderDomain* d = [[NSFileProviderDomain alloc] initWithIdentifier:@"files" displayName:@"RDMachine"];
-    __block NSError* err = nil;
-    if (!Wait(^(dispatch_semaphore_t sem) {
+    if (!Wait(ending, ^(dispatch_semaphore_t sem) {
           [NSFileProviderManager addDomain:d
                          completionHandler:^(NSError* e) {
                            err = e;
@@ -376,93 +298,101 @@ bool ConnectOnce(Hub& h, std::string* error) {
                          }];
         })) {
       *error = "adding the File Provider domain timed out";
-      return false;
+      return nil;
     }
     if (err) {
       *error = "cannot add the File Provider domain: " + Std(err.localizedDescription);
-      return false;
+      return nil;
     }
-    h.domain = d;
+    *domain = d;
   }
-  if (!h.root) {
-    __block NSURL* root = nil;
-    __block NSError* err = nil;
-    NSFileProviderManager* m = [NSFileProviderManager managerForDomain:h.domain];  // (captured below)
-    if (!Wait(^(dispatch_semaphore_t sem) {
-          [m getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier
-                              completionHandler:^(NSURL* u, NSError* e) {
-                                root = u;
-                                err = e;
-                                dispatch_semaphore_signal(sem);
-                              }];
-        }) || !root) {
+  if (!*root) {
+    __block NSURL* found = nil;
+    NSFileProviderManager* m = [NSFileProviderManager managerForDomain:*domain];  // (captured below)
+    const bool answered = Wait(ending, ^(dispatch_semaphore_t sem) {
+      [m getUserVisibleURLForItemIdentifier:NSFileProviderRootContainerItemIdentifier
+                          completionHandler:^(NSURL* u, NSError* e) {
+                            found = u;
+                            err = e;
+                            dispatch_semaphore_signal(sem);
+                          }];
+    });
+    if (!answered || !found) {
       *error = "the RDMachine location is not available (turn it on in System Settings > General > Login Items & "
-               "Extensions)" + (err ? ": " + Std(err.localizedDescription) : std::string());
-      return false;
+               "Extensions)" + (answered && err ? ": " + Std(err.localizedDescription) : std::string());
+      return nil;
     }
-    h.root = root;
+    *root = found;
   }
   __block NSFileProviderService* service = nil;
-  __block NSError* err = nil;
-  NSURL* root_url = h.root;
-  if (!Wait(^(dispatch_semaphore_t sem) {
-        [NSFileManager.defaultManager
-            getFileProviderServicesForItemAtURL:root_url
-                              completionHandler:^(NSDictionary<NSFileProviderServiceName, NSFileProviderService*>* s, NSError* e) {
-                                service = s[RDMFilesServiceName];
-                                err = e;
-                                dispatch_semaphore_signal(sem);
-                              }];
-      }) || !service) {
-    *error = "the RDMachine location is turned off or not ready" + (err ? ": " + Std(err.localizedDescription) : std::string());
-    return false;
+  NSURL* root_url = *root;
+  bool answered = Wait(ending, ^(dispatch_semaphore_t sem) {
+    [NSFileManager.defaultManager
+        getFileProviderServicesForItemAtURL:root_url
+                          completionHandler:^(NSDictionary<NSFileProviderServiceName, NSFileProviderService*>* s, NSError* e) {
+                            service = s[RDMFilesServiceName];
+                            err = e;
+                            dispatch_semaphore_signal(sem);
+                          }];
+  });
+  if (!answered || !service) {
+    *error = "the RDMachine location is turned off or not ready" +
+             (answered && err ? ": " + Std(err.localizedDescription) : std::string());
+    return nil;
   }
   __block NSXPCConnection* conn = nil;
-  if (!Wait(^(dispatch_semaphore_t sem) {
-        [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection* c, NSError* e) {
-          conn = c;
-          err = e;
-          dispatch_semaphore_signal(sem);
-        }];
-      }) || !conn) {
-    *error = "cannot connect to the extension" + (err ? ": " + Std(err.localizedDescription) : std::string());
-    return false;
+  answered = Wait(ending, ^(dispatch_semaphore_t sem) {
+    [service getFileProviderConnectionWithCompletionHandler:^(NSXPCConnection* c, NSError* e) {
+      conn = c;
+      err = e;
+      dispatch_semaphore_signal(sem);
+    }];
+  });
+  if (!answered || !conn) {
+    *error = "cannot connect to the extension" + (answered && err ? ": " + Std(err.localizedDescription) : std::string());
+    return nil;
   }
-  conn.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RDMFilesExtension)];
-  conn.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RDMFilesHost)];
-  conn.exportedObject = [RDMFilesHub shared];
-  __weak NSXPCConnection* weak = conn;
-  auto lost = ^{
-    Hub& hh = TheHub();
-    std::lock_guard lock(hh.mu);
-    if (hh.conn == weak) hh.conn = nil;
-    // Waiting files will not arrive at a new extension process.
-    for (auto& [id, c] : hh.copies) c.requested.clear();
-  };
-  conn.invalidationHandler = lost;
-  conn.interruptionHandler = lost;
-  [conn resume];
+  Use(conn);
+  return conn;
+}
+
+// The connection to the extension, made if there is none. Waits (never under the hub's lock).
+NSXPCConnection* Connect(const std::atomic<bool>& ending, std::string* error) {
+  Hub& h = TheHub();
+  std::unique_lock one(h.connecting, std::defer_lock);
+  while (!one.try_lock_for(std::chrono::milliseconds(50))) {
+    if (!ending) continue;
+    *error = "the session ends";
+    return nil;
+  }
+  NSFileProviderDomain* domain = nil;
+  NSURL* root = nil;
+  {
+    InHub g;
+    if (h.conn) return h.conn;
+    if (h.tests) return nil;
+    if (Now() < h.retry_after) {
+      *error = h.last_error;
+      return nil;
+    }
+    domain = h.domain;
+    root = h.root;
+  }
+  NSXPCConnection* conn = ConnectOnce(ending, &domain, &root, error);
+  InHub g;
+  h.domain = domain;
+  h.root = root;
+  if (!conn) {
+    h.last_error = *error;
+    if (!ending) h.retry_after = Now() + 30;
+    return nil;
+  }
   h.conn = conn;
+  h.last_error.clear();
   Log("connected to the extension");
-  return true;
-}
-
-// What has arrived of a file still on its way, for the extension to hand on
-// in pieces (Finder copies as it comes).
-void DeliverGrowing(Hub& h, const std::string& item_id, const std::string& local_path, uint64_t bytes) {
-  NSFileHandle* fh = [NSFileHandle fileHandleForReadingAtPath:NS(local_path)];
-  if (!fh) return;
-  [Proxy(h.conn) fileGrowing:NS(item_id) handle:fh];
-  if (bytes > 0) [Proxy(h.conn) progress:NS(item_id) bytes:bytes];
-}
-
-void Deliver(Hub& h, const std::string& item_id, const std::string& local_path) {
-  NSFileHandle* fh = [NSFileHandle fileHandleForReadingAtPath:NS(local_path)];
-  if (!fh) {
-    [Proxy(h.conn) itemFailed:NS(item_id) reason:@"the fetched file cannot be read"];
-    return;
-  }
-  [Proxy(h.conn) fileReady:NS(item_id) handle:fh];
+  // A new extension process knows nothing: show the copies again.
+  for (const auto& [id, json] : h.published) [Proxy(conn) publish:json reply:^(NSString*){}];
+  return conn;
 }
 
 }  // namespace
@@ -474,120 +404,77 @@ void Deliver(Hub& h, const std::string& item_id, const std::string& local_path) 
   dispatch_once(&once, ^{ hub = [[RDMFilesHub alloc] init]; });
   return hub;
 }
-
-- (void)listItem:(NSString*)topItemID {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  std::string copy_id;
-  uint32_t item = 0;
-  auto it = ParseItemId(Std(topItemID), &copy_id, &item) ? h.copies.find(copy_id) : h.copies.end();
-  rdm::FileRequester* r = it == h.copies.end() ? nullptr : (it->second.fetcher ?: RequesterFor(h, it->second));
-  if (!r) {
-    NSString* why = it == h.copies.end() ? @"gone" : @"RDMachine is not connected";
-    if (h.conn) [Proxy(h.conn) setTree:[NSJSONSerialization dataWithJSONObject:@{@"item" : topItemID, @"error" : why} options:0 error:nil]];
-    return;
-  }
-  it->second.last_used = CFAbsoluteTimeGetCurrent();
-  r->RequestFileList(it->second.announce, item);
-}
-
-- (void)fetchItem:(NSString*)itemID {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  const std::string id = Std(itemID);
-  std::string copy_id;
-  uint32_t item = 0;
-  auto it = ParseItemId(id, &copy_id, &item) ? h.copies.find(copy_id) : h.copies.end();
-  if (it == h.copies.end() || item >= it->second.items.size()) {
-    if (h.conn) [Proxy(h.conn) itemFailed:itemID reason:@"no longer on offer"];
-    return;
-  }
-  Copy& c = it->second;
-  c.last_used = CFAbsoluteTimeGetCurrent();
-  if (auto r = c.ready.find(id); r != c.ready.end()) {
-    Deliver(h, id, r->second);
-    return;
-  }
-  if (auto g = c.growing.find(id); g != c.growing.end()) DeliverGrowing(h, id, g->second.first, g->second.second);
-  c.requested.insert(id);
-  if (!c.fetcher) c.fetcher = RequesterFor(h, c);
-  if (!c.fetcher) {
-    // Not connected right now: wait a while for the session to come back.
-    Schedule(h, c, kOrphanSeconds);
-    return;
-  }
-  c.active.insert(item);
-  StartReceiving(h, c, item);
-  c.fetcher->RequestFileFetch(c.announce, item, NameOf(c, item));
-}
+- (void)listItem:(NSString*)topItemID { InHub()->book.AskTree(Std(topItemID), Now()); }
+- (void)fetchItem:(NSString*)itemID { InHub()->book.Ask(Std(itemID), Now()); }
+- (void)cancelItem:(NSString*)itemID { InHub()->book.Cancel(Std(itemID), Now()); }
 @end
 
 namespace rdm {
 
-MacFileTarget::~MacFileTarget() {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  h.targets.erase(this);
-  for (auto& [id, c] : h.copies) {
-    if (c.target == this) c.target = nullptr;
-  }
-}
-
 void MacFileTarget::SetRequester(FileRequester* r) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  h.targets.insert(this);
-  requester = r;
-  Adopt(h, this);
-}
-
-void MacFileTarget::DropRequester(FileRequester* r) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  if (requester == r) requester = nullptr;
-  for (auto& [id, c] : h.copies) {
-    if (c.fetcher != r) continue;
-    c.fetcher = nullptr;
-    if (!c.Busy()) continue;
-    // Cut short: another session of the same peer goes on with it (one that
-    // took over), or the next one does if it comes in time.
-    if (rdm::FileRequester* next = RequesterFor(h, c)) {
-      Resume(c, next);
-    } else {
-      Schedule(h, c, kOrphanSeconds);
-    }
+  NSFileProviderDomain* domain = nil;
+  {
+    InHub h;
+    h->book.Connected(r, peer_, Now());
+    if (std::exchange(h->held_back, false)) domain = h->domain;
   }
+  if (!domain) return;
+  NSError* e = [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorServerUnreachable userInfo:nil];
+  [[NSFileProviderManager managerForDomain:domain] signalErrorResolved:e completionHandler:^(NSError*){}];
 }
 
-std::optional<std::vector<std::string>> MacFileTarget::Publish(uint64_t announce, const std::vector<FileEntry>& items) {
+void MacFileTarget::DropRequester(FileRequester* r) { InHub()->book.Gone(r, Now()); }
+
+std::vector<PasteWork> MacFileTarget::TakeWork(FileRequester* r) { return InHub()->book.TakeWork(r); }
+
+void MacFileTarget::OnClipboard(uint64_t announce) { InHub()->book.OnClipboard(announce, Now()); }
+
+bool MacFileTarget::Offered(uint64_t announce) {
+  Shown& s = TheShown();
+  std::lock_guard lock(s.mu);
+  auto it = s.offered.find(announce);
+  return it != s.offered.end() && Now() < it->second;
+}
+
+std::optional<std::vector<std::string>> MacFileTarget::Publish(uint64_t announce, const std::vector<FileEntry>& items,
+                                                               const std::atomic<bool>& ending) {
   @autoreleasepool {
-    Hub& h = TheHub();
-    std::unique_lock lock(h.mu);
-    std::string error;
-    if (!Connect(h, &error)) {
+    std::string error, copy, root;
+    NSXPCConnection* conn = Connect(ending, &error);
+    if (!conn) {
       Log("copied files are pasted as names: " + error);
       return std::nullopt;
     }
-    if (Copy* old = ByAnnounce(h, announce)) {
-      // The same copy again (announced after a reconnect): as it is.
-      old->on_clipboard = true;
-      std::vector<std::string> paths;
-      for (const auto& e : old->items) paths.push_back(Std(h.root.path) + "/" + old->id + "/" + e.path);
-      return paths;
+    NSFileProviderDomain* domain = nil;
+    bool known = false;
+    {
+      InHub h;
+      root = Std(h->root.path);
+      domain = h->domain;
+      if (const std::string* id = h->book.IdOf(announce)) {
+        copy = *id;
+        known = true;
+      } else {
+        // Unique across runs: the system remembers items by identifier, and an
+        // earlier run's "c1/0" (a failed fetch, in back-off) would stand in for
+        // this one's.
+        copy = "c" + std::to_string(static_cast<long long>(time(nullptr))) + "-" + std::to_string(++h->counter);
+        h->book.Add(copy, announce, peer_, items, Now());
+      }
     }
-    // Unique across runs: the system remembers items by identifier, and an
-    // earlier run's "c1/0" (a failed fetch, in back-off) would stand in for
-    // this one's.
-    const std::string copy_id = "c" + std::to_string(static_cast<long long>(time(nullptr))) + "-" + std::to_string(++h.counter);
+    std::vector<std::string> paths;
+    for (const auto& e : items) paths.push_back(root + "/" + copy + "/" + e.path);
+    if (known) return paths;
     NSData* entries = [NS(EncodeFileEntries(items)) dataUsingEncoding:NSUTF8StringEncoding];
-    NSMutableDictionary* d = [NSMutableDictionary dictionary];
-    d[@"copy"] = NS(copy_id);
-    d[@"items"] = [NSJSONSerialization JSONObjectWithData:entries options:0 error:nil] ?: @[];
+    NSDictionary* d = @{
+      @"copy" : NS(copy),
+      @"items" : [NSJSONSerialization JSONObjectWithData:entries options:0 error:nil] ?: @[],
+      @"cancel" : @YES
+    };
     NSData* json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
-    NSXPCConnection* conn = h.conn;
-    lock.unlock();  // the reply may need the hub (another session's callbacks)
-    __block NSString* failed = @"no answer";
-    const bool answered = Wait(^(dispatch_semaphore_t sem) {
+    InHub()->published[copy] = json;
+    __block NSString* failed = nil;
+    const bool answered = Wait(ending, ^(dispatch_semaphore_t sem) {
       [[conn remoteObjectProxyWithErrorHandler:^(NSError* e) {
         failed = e.localizedDescription;
         dispatch_semaphore_signal(sem);
@@ -597,25 +484,11 @@ std::optional<std::vector<std::string>> MacFileTarget::Publish(uint64_t announce
              dispatch_semaphore_signal(sem);
            }];
     });
-    lock.lock();
     if (!answered || failed) {
-      Log("the extension did not take the copy: " + (failed ? Std(failed) : std::string("timed out")));
-      return std::nullopt;
+      Log("the extension did not take the copy: " + (answered ? Std(failed) : std::string("no answer")));
+      return std::nullopt;  // (what the book has of it goes in a minute)
     }
-    Copy& c = h.copies[copy_id];
-    c.id = copy_id;
-    c.announce = announce;
-    c.peer = peer;
-    c.target = this;
-    c.fetcher = requester;
-    c.items = items;
-    c.json = json;
-    c.last_used = CFAbsoluteTimeGetCurrent();
-    h.by_announce[announce] = copy_id;
-    h.targets.insert(this);
-    std::vector<std::string> paths;
-    const std::string root = Std(h.root.path);
-    for (const auto& e : items) paths.push_back(root + "/" + copy_id + "/" + e.path);
+    if (!domain) return paths;  // tests
     // The copy's folder shows its items on disk only once it is populated
     // (until then they wait for their parent). Listing it does that from a
     // Terminal, but not from the server running as a launchd agent: without
@@ -623,9 +496,8 @@ std::optional<std::vector<std::string>> MacFileTarget::Publish(uint64_t announce
     // ~/Library/CloudStorage for it, and the paste then gets a file URL that
     // does not exist (Finder pastes the names as a text clipping). Asking the
     // File Provider to download the folder populates it whoever asks.
-    NSString* folder = NS(root + "/" + copy_id);
-    NSString* folder_id = NS(copy_id);
-    NSFileProviderDomain* domain = h.domain;
+    NSString* folder = NS(root + "/" + copy);
+    NSString* folder_id = NS(copy);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       [[NSFileProviderManager managerForDomain:domain]
           requestDownloadForItemWithIdentifier:folder_id
@@ -644,141 +516,96 @@ std::optional<std::vector<std::string>> MacFileTarget::Publish(uint64_t announce
   }
 }
 
-void MacFileTarget::Withdraw(uint64_t announce) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  Copy* c = ByAnnounce(h, announce);
-  if (!c) return;
-  c->on_clipboard = false;
-  Settle(h, *c);
-}
-
-void MacFileTarget::OnNamesPasted() {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  if (h.conn || h.last_error.empty()) return;  // not because RDMachine is off
-  const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-  if (h.prompted != 0 && now - h.prompted < kPromptEverySeconds) return;
-  h.prompted = now;
+void MacFileTarget::OnNamesPasted(size_t too_many) {
+  if (too_many > 0) {
+    Prompt([NSString stringWithFormat:@"复制了 %zu 个文件，一次最多能粘贴 %zu 个", too_many, kMaxCopiedFiles],
+           @"所以只粘贴了文件名。把它们放进一个文件夹再复制这个文件夹，就能一次粘贴过来。", false);
+    return;
+  }
+  {
+    InHub h;
+    if (h->conn || h->last_error.empty()) return;  // not because RDMachine is off
+    if (h->prompted != 0 && Now() - h->prompted < kPromptEverySeconds) return;
+    h->prompted = Now();
+  }
   Log("files were pasted as names; asking to turn RDMachine on");
-  Prompt();
+  Prompt(@"要粘贴文件，请先打开 RDMachine",
+         @"另一台 Mac 复制的是文件，这台 Mac 上还不能粘贴文件，所以只粘贴了文件名。\n\n"
+         @"在“系统设置 → 通用 → 登录项与扩展”里打开 RDMachine（在“文件提供程序”下面），"
+         @"之后在另一台 Mac 上重新复制一次，就能粘贴文件了。只需要打开一次。",
+         true);
 }
 
 void MacFileTarget::OnList(uint64_t announce, uint32_t item, const std::vector<FileEntry>& entries,
                            const std::string& error) {
+  if (!error.empty()) {
+    InHub()->book.TreeError(announce, item, error);
+    return;
+  }
   @autoreleasepool {
-    Hub& h = TheHub();
-    std::lock_guard lock(h.mu);
-    Copy* c = ByAnnounce(h, announce);
-    if (!c || !h.conn) return;
-    NSMutableDictionary* d = [NSMutableDictionary dictionary];
-    d[@"item"] = NS(ItemId(c->id, item));
-    if (!error.empty()) {
-      d[@"error"] = NS(error);
-    } else {
-      uint64_t bytes = 0;
-      for (const auto& e : entries) bytes += e.kind == FileKind::kFile ? e.size : 0;
-      c->tree_bytes[item] = bytes;
-      if (auto r = c->receiving.find(item); r != c->receiving.end() && r->second.total == 0) {
-        r->second.total = bytes;
-        NoteProgress(h);
-      }
-      NSData* j = [NS(EncodeFileEntries(entries)) dataUsingEncoding:NSUTF8StringEncoding];
-      d[@"entries"] = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] ?: @[];
-    }
-    [Proxy(h.conn) setTree:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil]];
+    // Made before the hub is entered: a big folder's takes a while.
+    uint64_t bytes = 0;
+    for (const auto& e : entries) bytes += e.kind == FileKind::kFile ? e.size : 0;
+    NSString* list = NS(EncodeFileEntries(entries));
+    InHub h;
+    const std::string* copy = h->book.TreeHere(announce, item, bytes);
+    if (!copy || !h->conn) return;
+    NSString* top = NS(*copy + "/" + std::to_string(item));
+    NSString* json = [NSString stringWithFormat:@"{\"item\":\"%@\",\"entries\":%@}", top, list];
+    [Proxy(h->conn) setTree:[json dataUsingEncoding:NSUTF8StringEncoding]];
   }
 }
 
-void MacFileTarget::OnFileStarted(uint64_t announce, uint32_t item, const FileEntry& entry,
-                                  const std::string& local_path) {
-  @autoreleasepool {
-    Hub& h = TheHub();
-    std::lock_guard lock(h.mu);
-    Copy* c = ByAnnounce(h, announce);
-    if (!c) return;
-    const std::string id = ItemId(c->id, item, entry.path);
-    c->growing[id] = {local_path, entry.offset};
-    Received(h, *c, item, entry.path, entry.offset);
-    if (c->requested.count(id) && h.conn) DeliverGrowing(h, id, local_path, entry.offset);
-  }
+void MacFileTarget::OnFileStarted(uint64_t announce, uint32_t item, const FileEntry& e, const std::string& local_path) {
+  @autoreleasepool { InHub()->book.FileStarted(announce, item, e.path, local_path, e.offset); }
 }
 
 void MacFileTarget::OnProgress(uint64_t announce, uint32_t item, const std::string& path, uint64_t bytes) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  Copy* c = ByAnnounce(h, announce);
-  if (!c) return;
-  const std::string id = ItemId(c->id, item, path);
-  if (auto it = c->growing.find(id); it != c->growing.end()) it->second.second = bytes;
-  Received(h, *c, item, path, bytes);
-  if (c->requested.count(id) && h.conn) [Proxy(h.conn) progress:NS(id) bytes:bytes];
+  InHub()->book.FileProgress(announce, item, path, bytes);
 }
 
-void MacFileTarget::OnFileReady(uint64_t announce, uint32_t item, const FileEntry& entry, const std::string& local_path) {
-  if (entry.kind != FileKind::kFile) return;  // folders and links are metadata only
-  @autoreleasepool {
-    Hub& h = TheHub();
-    std::lock_guard lock(h.mu);
-    Copy* c = ByAnnounce(h, announce);
-    if (!c) return;
-    const std::string id = ItemId(c->id, item, entry.path);
-    c->growing.erase(id);
-    c->ready[id] = local_path;  // for a later paste of the same copy, too
-    Received(h, *c, item, entry.path, entry.size);
-    if (c->requested.erase(id) && h.conn) Deliver(h, id, local_path);
-  }
+void MacFileTarget::OnFileReady(uint64_t announce, uint32_t item, const FileEntry& e, const std::string& local_path) {
+  if (e.kind != FileKind::kFile) return;  // folders and links are metadata only
+  @autoreleasepool { InHub()->book.FileReady(announce, item, e.path, local_path, e.size); }
 }
 
 void MacFileTarget::OnItemDone(uint64_t announce, uint32_t item, const std::string& error) {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
-  Copy* c = ByAnnounce(h, announce);
-  if (!c) return;
-  c->active.erase(item);
-  if (c->receiving.erase(item)) NoteProgress(h);
-  const std::string prefix = ItemId(c->id, item);
-  for (auto it = c->requested.begin(); it != c->requested.end();) {
-    if (*it == prefix || it->rfind(prefix + "/", 0) == 0) {
-      if (h.conn) [Proxy(h.conn) itemFailed:NS(*it) reason:NS(error.empty() ? "not in what the peer sent" : error)];
-      it = c->requested.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  Settle(h, *c);
+  InHub()->book.ItemDone(announce, item, error, Now());
 }
 
 FileReceiveProgress CurrentFileReceive() {
-  Hub& h = TheHub();
-  std::lock_guard lock(h.mu);
+  Shown& s = TheShown();
+  std::lock_guard lock(s.mu);
   FileReceiveProgress p;
-  bool unknown = false;
-  for (const auto& [id, c] : h.copies) {
-    for (const auto& [item, r] : c.receiving) {
-      if (p.items++ == 0) p.name = NameOf(c, item);
-      for (const auto& [path, bytes] : r.files) p.bytes += bytes;
-      p.total += r.total;
-      unknown = unknown || r.total == 0;
-    }
-  }
-  p.active = p.items > 0;
-  if (unknown) p.total = 0;
-  const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  p.active = s.now.items > 0;
+  p.name = s.now.name;
+  p.items = s.now.items;
+  p.bytes = s.now.bytes;
+  p.total = s.now.total_known ? s.now.total : 0;
+  const double now = Now();
   if (!p.active) {
-    h.rate = 0;
-    h.rate_at = 0;
-  } else if (h.rate_at == 0 || p.bytes < h.rate_bytes) {
-    h.rate_at = now;
-    h.rate_bytes = p.bytes;
-  } else if (now - h.rate_at >= 0.5) {
-    const double inst = static_cast<double>(p.bytes - h.rate_bytes) / (now - h.rate_at);
-    h.rate = h.rate > 0 ? 0.7 * h.rate + 0.3 * inst : inst;
-    h.rate_at = now;
-    h.rate_bytes = p.bytes;
+    s.rate = s.rate_at = 0;
+  } else if (s.rate_at == 0 || p.bytes < s.rate_bytes) {
+    s.rate_at = now;
+    s.rate_bytes = p.bytes;
+  } else if (now - s.rate_at >= 0.5) {
+    const double inst = static_cast<double>(p.bytes - s.rate_bytes) / (now - s.rate_at);
+    s.rate = s.rate > 0 ? 0.7 * s.rate + 0.3 * inst : inst;
+    s.rate_at = now;
+    s.rate_bytes = p.bytes;
   }
-  p.bytes_per_second = h.rate;
+  p.bytes_per_second = s.rate;
   return p;
+}
+
+void UseFilesExtensionForTests(void* xpc_connection, const std::string& root, const std::string& staging_dir) {
+  NSXPCConnection* conn = (__bridge NSXPCConnection*)xpc_connection;
+  Use(conn);
+  InHub h;
+  h->conn = conn;
+  h->root = [NSURL fileURLWithPath:NS(root)];
+  h->staging = staging_dir;
+  h->tests = true;
 }
 
 std::string DescribeFileReceive(const FileReceiveProgress& p) {
@@ -816,7 +643,8 @@ bool RegisterFileDomain(std::string* error) {
   }
   NSFileProviderDomain* d = [[NSFileProviderDomain alloc] initWithIdentifier:@"files" displayName:@"RDMachine"];
   __block NSError* err = nil;
-  if (!Wait(^(dispatch_semaphore_t sem) {
+  static const std::atomic<bool> never{false};
+  if (!Wait(never, ^(dispatch_semaphore_t sem) {
         [NSFileProviderManager addDomain:d
                        completionHandler:^(NSError* e) {
                          err = e;
@@ -835,7 +663,7 @@ bool RegisterFileDomain(std::string* error) {
 
 std::shared_ptr<FileTarget> SystemFileTarget(const std::string& peer) {
   static const bool has = HasExtension();
-  if (!has) return nullptr;
+  if (!has && !InHub()->tests) return nullptr;
   return std::make_shared<MacFileTarget>(peer);
 }
 

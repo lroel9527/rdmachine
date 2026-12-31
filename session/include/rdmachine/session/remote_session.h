@@ -203,7 +203,6 @@ class RemoteSession {
   bool has_session_ = false;
   Picture* told_ = nullptr;
 
-  std::optional<ClipboardSync::Position> clipboard_left_;  // where the last picture's clipboard left off (thread_'s)
   std::atomic<bool> stop_{false};
   std::string lost_;  // why the session ended, if it was lost: the bye says so. thread_'s until it is joined
   std::thread thread_;

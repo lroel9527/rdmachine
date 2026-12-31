@@ -49,9 +49,11 @@
 // copies something else, and after a reconnect.
 //
 // Plain POSIX files.
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -61,8 +63,9 @@
 #include <utility>
 #include <vector>
 
-#include "rdmachine/transfer_pacer.h"
+#include "rdmachine/bulk_gate.h"
 
+struct ZSTD_CCtx_s;
 struct ZSTD_DCtx_s;
 
 namespace rdm {
@@ -80,10 +83,16 @@ bool IsFileMessage(uint32_t type);
 
 // Limits, both ways.
 constexpr size_t kMaxFileDataPiece = 1 << 20;   // one data piece, uncompressed
-constexpr size_t kMaxAnnouncedFiles = 1000;      // top-level items of one copy
+constexpr size_t kMaxCopiedFiles = 10000;        // top-level items of one copy
+constexpr size_t kMaxFilesBefore6 = 1000;        // what a peer before clipboard version 6 takes
 constexpr size_t kMaxListedEntries = 100000;     // one item's tree
 constexpr size_t kMaxFilePathBytes = 4096;
 constexpr size_t kMaxXattrBytes = 16 * 1024;     // one entry's extended attributes
+
+// A session that was cut has this long to come back: the client tries for
+// 120 s (client_support.h), and a connection may take up to 15 s to come up
+// (remote_session.cpp). Until then whoever waits is kept waiting.
+constexpr double kSessionComesBackSeconds = 150;
 
 enum class FileKind { kFile, kDir, kLink };
 
@@ -118,6 +127,7 @@ bool IsSafeFileName(std::string_view name);
 std::string EncodeFileEntries(const std::vector<FileEntry>& entries);
 std::optional<std::vector<FileEntry>> DecodeFileEntries(std::string_view json_array, bool names_only, size_t max);
 
+constexpr uint32_t kAllItems = UINT32_MAX;  // the copy's items themselves (clipboard version 6)
 struct FileListRequest {
   uint64_t announce = 0;
   uint64_t id = 0;  // the pasting side's numbering
@@ -208,13 +218,24 @@ bool WalkLocalTree(const std::string& root, size_t max, std::vector<FileEntry>* 
 
 // ---- the pasting side's file system ---------------------------------------
 
-// Asks for what the target needs from the peer (FileTransfer; any thread).
+// A connected session, as the target sees it (FileTransfer).
 class FileRequester {
  public:
   virtual ~FileRequester() = default;
-  virtual void RequestFileList(uint64_t announce, uint32_t item) = 0;
-  // `name`: the item's, as announced (where it is written).
-  virtual void RequestFileFetch(uint64_t announce, uint32_t item, const std::string& name) = 0;
+  // The target has work for it (TakeWork). Any thread; returns at once.
+  virtual void Wake() = 0;
+};
+
+// What a session is to do for what is pasted here.
+struct PasteWork {
+  enum class Kind : uint8_t {
+    kTree,   // ask the peer for what is in the folder
+    kFetch,  // ask it for the item's content
+    kStop,   // tell it that nobody wants the content any more
+  } kind = Kind::kFetch;
+  uint64_t announce = 0;
+  uint32_t item = 0;
+  std::string name;  // the item's, as announced (where it is written)
 };
 
 // Where pasted files appear (macOS: the File Provider extension). Called on
@@ -222,26 +243,36 @@ class FileRequester {
 class FileTarget {
  public:
   virtual ~FileTarget() = default;
-  // Who to ask. A target may outlive a session and serve the next one: what
-  // was being fetched when a connection dropped is asked for again from the
-  // new requester (the same announcement and item), which goes on from where
-  // the old one stopped.
+  // Whose files these are: sessions with the same peer go on with each other's.
+  virtual std::string Peer() const { return {}; }
+  // A session is connected: from now on it takes work. A target may outlive a
+  // session and serve the next one: what was being fetched when a connection
+  // dropped goes to the next session, which goes on where the old one stopped.
   virtual void SetRequester(FileRequester* requester) = 0;
-  // `requester` is going away (no-op if another one took its place).
+  // `requester` is going away.
   virtual void DropRequester(FileRequester* requester) = 0;
+  // What `requester` is to do now; each piece of work is given out once.
+  virtual std::vector<PasteWork> TakeWork(FileRequester* requester) = 0;
   // The peer copied these items (names, sizes, kinds): make them appear,
   // without content, and return a local path for each, in order, for the
   // clipboard. nullopt when files cannot be pasted here now (the clipboard
-  // then gets their names only).
-  virtual std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items) = 0;
-  // What was published is no longer on the clipboard (the peer or this side
-  // copied something else, or the session ended). What is being fetched from
-  // it goes on; the target drops it when that is over.
-  virtual void Withdraw(uint64_t announce) = 0;
-  // The peer's files could not be published (Publish gave nullopt) and an
-  // application pasted their names instead (macOS: RDMachine is turned off
-  // in System Settings).
-  virtual void OnNamesPasted() {}
+  // then gets their names only). It may wait for the system for some seconds,
+  // but not once `ending` is set (the session ends, and somebody waits for that).
+  virtual std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items,
+                                                          const std::atomic<bool>& ending) = 0;
+  // Which published copy the clipboard here holds now (0: none). What is being
+  // fetched from the others goes on; the target drops them when that is over.
+  virtual void OnClipboard(uint64_t announce) = 0;
+  // Whether a paste of the copy can get anywhere now (an application waits for
+  // the answer).
+  virtual bool Offered(uint64_t announce) {
+    (void)announce;
+    return true;
+  }
+  // An application pasted the names of files that could not be offered: Publish
+  // gave nullopt (macOS: RDMachine is turned off in System Settings), or there
+  // are more than kMaxCopiedFiles (`too_many`: how many; else 0).
+  virtual void OnNamesPasted(size_t too_many) { (void)too_many; }
   // Answers.
   virtual void OnList(uint64_t announce, uint32_t item, const std::vector<FileEntry>& entries,
                       const std::string& error) = 0;
@@ -264,7 +295,7 @@ class FileTarget {
 void RemoveStagedCopy(const std::string& staging_dir, uint64_t announce);
 
 // Both sides of file pasting for one session. Driven by ClipboardSync on its
-// thread (Handle, Pump and the rest); only Post* are thread-safe.
+// thread (Handle, Pump and the rest); only Wake and Ending are thread-safe.
 //
 // Copying side: copies are remembered for the whole process (the last
 // kKeptCopies), so a later session answers fetches of an earlier one's.
@@ -279,18 +310,21 @@ class FileTransfer : public FileRequester {
     // Where fetched items are written (pasting side). The target removes
     // what it no longer offers (RemoveStagedCopy).
     std::string staging_dir;
-    TransferPacer::Options pacer;
-    std::function<uint64_t()> congestion_events;
     std::function<uint64_t()> clock;  // microseconds; empty = steady clock
     std::function<void(const std::string&)> log;
-    // The data of a stream goes through send_bulk when set: rdaccel's bulk
-    // channel, below the picture. bulk_queued says how much of it waits in
-    // the transport (-1: unknown, e.g. over TCP or with an older peer); when
-    // known, the stream keeps that short instead of pacing itself.
+    // Streams and lists go through send_bulk when set: rdaccel's bulk channel,
+    // below the picture, at the pace of its congestion control. bulk_queued
+    // says how much of it waits in the transport (-1: not known).
     SendFn send_bulk;
     std::function<int64_t()> bulk_queued;
-    // Posts a request to the clipboard's thread (ClipboardSync wires this).
-    std::function<void(uint32_t kind, uint64_t announce, uint32_t item, const std::string& name)> post;
+    // For lists, which are long and shrink well: on the bulk channel, packed
+    // when the peer takes that (ClipboardSync knows).
+    SendFn send_list;
+    // Has DoWork called soon on the clipboard's thread (ClipboardSync wires this).
+    std::function<void()> wake;
+    // The list of a copy that was announced by its number of files came: the
+    // local paths, or nullopt.
+    std::function<void(uint64_t key, std::optional<std::vector<std::string>> paths)> listed;
   };
 
   static constexpr size_t kKeptCopies = 32;
@@ -298,11 +332,10 @@ class FileTransfer : public FileRequester {
   FileTransfer(SendFn send, Options options);
   ~FileTransfer() override;
 
-  bool CanPaste() const { return options_.target != nullptr; }
-
   // Copying side: this side's copy, announced as `announce` (NewCopyId), is
   // these local paths.
-  void SetOffered(uint64_t announce, std::vector<std::string> local_paths);
+  // `list`: the encoded entries, when the announcement only gives their number.
+  void SetOffered(uint64_t announce, std::vector<std::string> local_paths, std::string list = {});
   // The entries to announce for `local_paths` (names, sizes, kinds), and in
   // *kept the paths they are for (those that can be read).
   static std::vector<FileEntry> Describe(const std::vector<std::string>& local_paths, std::vector<std::string>* kept);
@@ -314,35 +347,49 @@ class FileTransfer : public FileRequester {
   // reconnect).
   std::optional<std::vector<std::string>> OnPeerAnnounce(uint64_t announce, const std::vector<FileEntry>& items,
                                                          bool unique_ids = true);
-  // The peer's copy is no longer on the clipboard here (fetches under way go
-  // on).
-  void Withdraw();
-  // An application pasted the names of files that could not be published.
-  void NamesPasted();
+  // The peer copied files and will say which when asked: asks (Options::listed
+  // has the answer).
+  void OnPeerCount(uint64_t announce) { peer_key_ = announce; }
+  void ListCopy(uint64_t key);
+  // Which copy the clipboard here holds now.
+  void OnClipboard(uint64_t key);
+  uint64_t key() const { return peer_key_; }  // of the peer's last copy
+  std::shared_ptr<FileTarget> target() const { return options_.target; }
+  // The connection is up: the target may give work from now on.
+  void Connected();
+  // The session is about to end: nothing waits for the system any more. Any thread.
+  void Ending() { ending_ = true; }
+  // Takes what the target has to do (after `wake`).
+  void DoWork();
 
-  void Handle(uint32_t type, const std::string& payload, uint64_t now);
-  // Sends what the pacer allows; returns when to come back.
-  uint64_t Pump(uint64_t now);
+  void Handle(uint32_t type, const std::string& payload);
+  // Hands the bulk channel what it has room for; returns when to come back.
+  uint64_t Pump(uint64_t now, BulkGate& gate);
+  uint64_t unacked() const;  // sent and not acknowledged, of all streams
   // The session ends: fetches under way are kept for the next one.
   void Stop();
 
-  // FileRequester (any thread): posted to the clipboard's thread.
-  void RequestFileList(uint64_t announce, uint32_t item) override;
-  void RequestFileFetch(uint64_t announce, uint32_t item, const std::string& name) override;
-  // On the clipboard's thread, for what was posted.
-  static constexpr uint32_t kPostList = 1, kPostFetch = 2;
-  void OnPosted(uint32_t kind, uint64_t announce, uint32_t item, const std::string& name);
+  void Wake() override {
+    if (options_.wake) options_.wake();
+  }
 
  private:
   struct OutStream;
   struct InStream;
+  // What became of one of the peer's fetches on this, the copying side.
+  enum class SendState : uint8_t {
+    kQueued,   // its turn has not come
+    kSending,  // its stream is open and goes into the bulk channel (one at a time)
+    kSent,     // all of it is handed over; the last acknowledgement is on its way
+  };
+  struct Sending;
 
   // Copying side.
   void HandleListRequest(const std::string& payload);
   void HandleFetch(const std::string& payload);
-  void StartNextStream();
-  void HandleAck(const std::string& payload, uint64_t now);
-  void DropOutgoing(const std::string& reason, bool tell_peer);
+  void HandleAck(const std::string& payload);
+  Sending* Current();  // the one whose turn it is, opened; null: nothing to send
+  bool Open(Sending& s);
   // Pasting side.
   void HandleList(const std::string& payload);
   void HandleData(const std::string& payload, bool compressed);
@@ -354,28 +401,29 @@ class FileTransfer : public FileRequester {
   uint64_t WireAnnounce(uint64_t key) const;
   void Log(const std::string& line);
   uint64_t Now() const;
-  bool SendData(uint32_t type, std::string_view payload);
-  static std::string SentLine(const OutStream& o);
-  // Pump with the transport's bulk queue known: fill it up to a target.
-  uint64_t PumpBulk(uint64_t now, int64_t queued);
+  bool SendBulk(uint32_t type, std::string_view payload);
+  bool SendList(std::string_view payload);
+  std::string Pack(const Sending& s, const std::string& chunk, uint32_t* type);
 
   const SendFn send_;
   const Options options_;
   uint64_t next_id_ = 0;
 
   // Copying side.
-  std::deque<FileFetch> fetches_;  // waiting for the outgoing slot
-  std::unique_ptr<OutStream> out_;
+  std::list<Sending> sending_;  // the peer's fetches, in the order they came
+  ZSTD_CCtx_s* zstd_out_ = nullptr;
+  std::string zbuf_out_;
+  int zstd_misses_ = 0, zstd_skip_ = 0;
+  uint64_t reported_us_ = 0;
 
   // Pasting side.
   uint64_t peer_key_ = 0;  // what is on the clipboard (0: nothing)
-  bool published_ = false;
-  bool names_only_ = false;  // the peer's files are on the clipboard as names
+  bool connected_ = false;
+  std::atomic<bool> ending_{false};
   uint64_t salt_ = 0;
   std::map<uint64_t, uint64_t> salted_;                       // key -> an older peer's announcement id
   std::map<uint64_t, std::pair<uint64_t, uint32_t>> lists_;  // list request id -> (key, item)
   std::map<uint64_t, std::unique_ptr<InStream>> ins_;       // fetch id -> stream
-  std::set<std::pair<uint64_t, uint32_t>> fetching_;         // (key, item) asked for
   ZSTD_DCtx_s* zstd_in_ = nullptr;                             // zdata
   std::string zbuf_in_;
 };

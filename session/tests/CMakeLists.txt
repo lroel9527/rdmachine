@@ -10,9 +10,12 @@ add_executable(rdm_session_tests
   test_ime_bridge.cpp test_ime_state_tracker.cpp test_ime_key_judge.cpp test_input_icon_cache.cpp)
 # The real NSPasteboard; needs a logged-in session (a pasteboard server).
 # The real virtual display (RDM_TEST_VIRTUAL_DESKTOP=1: it rearranges the displays).
-target_sources(rdm_session_tests PRIVATE test_system_clipboard_mac.mm test_virtual_desktop_mac.mm)
-set_source_files_properties(test_system_clipboard_mac.mm test_virtual_desktop_mac.mm
-  PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+# The File Provider extension, in the test's own process (no domain is added).
+target_sources(rdm_session_tests PRIVATE test_system_clipboard_mac.mm test_virtual_desktop_mac.mm test_file_target_mac.mm
+  ${PROJECT_SOURCE_DIR}/fileprovider/files_extension.m)
+set_source_files_properties(test_system_clipboard_mac.mm test_virtual_desktop_mac.mm test_file_target_mac.mm
+  ${PROJECT_SOURCE_DIR}/fileprovider/files_extension.m PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+target_link_libraries(rdm_session_tests PRIVATE "-framework UniformTypeIdentifiers")
 target_link_libraries(rdm_session_tests PRIVATE rdmachine::session GTest::gtest_main)
 target_include_directories(rdm_session_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/tests)
 include(GoogleTest)

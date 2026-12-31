@@ -14,7 +14,7 @@ add_library(rdm_core STATIC
   src/clipboard_sync.cpp
   src/clipboard_wire.cpp
   src/file_transfer.cpp
-  src/transfer_pacer.cpp
+  src/paste_book.cpp
   src/input_source_sync.cpp
   src/desktop.cpp
   src/picture_mode.cpp

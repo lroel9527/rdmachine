@@ -526,14 +526,19 @@ struct RecordingFileTarget : FileTarget {
     std::lock_guard lock(mu);
     if (requester == r) requester = nullptr;
   }
-  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items) override {
+  std::vector<PasteWork> TakeWork(FileRequester*) override {
+    std::lock_guard lock(mu);
+    return std::exchange(work, {});
+  }
+  std::optional<std::vector<std::string>> Publish(uint64_t announce, const std::vector<FileEntry>& items,
+                                                  const std::atomic<bool>&) override {
     std::lock_guard lock(mu);
     published = announce;
     std::vector<std::string> out;
     for (const auto& e : items) out.push_back("/placeholders/" + e.path);
     return out;
   }
-  void Withdraw(uint64_t) override {}
+  void OnClipboard(uint64_t) override {}
   void OnList(uint64_t, uint32_t, const std::vector<FileEntry>&, const std::string&) override {}
   void OnProgress(uint64_t, uint32_t, const std::string&, uint64_t) override {}
   void OnFileReady(uint64_t, uint32_t, const FileEntry&, const std::string&) override {
@@ -546,6 +551,7 @@ struct RecordingFileTarget : FileTarget {
   }
   std::mutex mu;
   FileRequester* requester = nullptr;
+  std::vector<PasteWork> work;
   uint64_t published = 0;
   int ready = 0;
   std::vector<std::string> done;
@@ -629,7 +635,8 @@ TEST_F(FilesE2E, AFolderCopiedOnTheClientIsFetchedWhenPasted) {
     std::lock_guard lock(target_->mu);
     ASSERT_TRUE(target_->requester);
     announce = target_->published;
-    target_->requester->RequestFileFetch(announce, 0, "folder");
+    target_->work.push_back({PasteWork::Kind::kFetch, announce, 0, "folder"});
+    target_->requester->Wake();
   }
   ASSERT_TRUE(WaitFor([&] {
     std::lock_guard lock(target_->mu);

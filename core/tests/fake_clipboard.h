@@ -72,6 +72,7 @@ class FakeClipboard : public Clipboard {
     std::lock_guard lock(mu_);
     return promise_;
   }
+  std::shared_ptr<ClipboardPromise> CurrentPromise() override { return promise(); }
   void set_can_promise(bool b) {
     std::lock_guard lock(mu_);
     can_promise_ = b;

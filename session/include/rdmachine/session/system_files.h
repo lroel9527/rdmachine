@@ -31,4 +31,9 @@ bool RegisterFileDomain(std::string* error);
 // ~/Library/Caches/<bundle id>/files (macOS).
 std::string FileStagingDir();
 
+// Tests: SystemFileTarget() then works with an extension inside this process:
+// `xpc_connection` (NSXPCConnection*, not resumed yet) leads to it, its
+// placeholders appear under `root`. No File Provider domain is added.
+void UseFilesExtensionForTests(void* xpc_connection, const std::string& root, const std::string& staging_dir);
+
 }  // namespace rdm
