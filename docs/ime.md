@@ -347,7 +347,7 @@ RDA_API rda_status rda_viewer_send_input_message(rda_viewer* v, uint32_t type, c
 
 - **顺序**：rdaccel 的 `tests/test_link.cpp`（第 4 节）。
 - **客户端那一半，和服务端的判断接在一起**：`client/tests/test_ime_typist.cpp`（6.7）。
-- **服务端那一半**：查看 RDMachine Input 的系统日志（控制器的创建、释放、激活、停用、按键接管，不含文字）：`/usr/bin/log show --predicate 'subsystem == "org.rdmachine.inputmethod"'`。客户端和服务端的调试日志（`ImeDebugLog`）记每条状态、每条报告反映到哪条（`answers`）和控制器（`ctl`）；6.3.x 到 6.6.x 的问题都是靠这两份日志和 lroel 的描述对上的。
+- **服务端那一半**：查看 RDMachine Input 的系统日志（控制器的创建、释放、激活、停用、按键接管，不含文字）：`/usr/bin/log show --predicate 'subsystem == "org.rdmachine.inputmethod"'`。服务端的调试日志（`defaults write org.rdmachine.server ImeDebugLog -bool YES`，默认关，查完要关）记每条状态、每条报告反映到哪条（`answers`）和控制器（`ctl`）。里面没有文字，也不写是哪个键，密码框里的键一行都不写（7.6.1；6.6.0 到 7.6.0 写了按键编号，从编号读得出打了什么，包括密码）；6.3.x 到 6.6.x 的问题都是靠它和 lroel 的描述对上的。
 - **位置查询**：`ime/tests/test_composition_anchor.mm`（组字时问到组字起点、不组字时问到光标、输入框不给就没有；旧的序号在同样的输入框里问不到）。服务端调试日志每条报告都有 `marked=`、`sel=`、`global=`，组字时 `global=-` 连成一片就是问不到。
 - **候选窗位置**：在第 2 节列出的应用里打字，看候选窗是否贴在组字起点；空输入框的第一个字、上屏后马上打下一个词、切换应用后第一段拼音、滚动后再打字，是出过问题的几种情况（6.3、6.6）。
 - **数值**：输入到画面的响应时间客户端已有（`_responseMs`）。可以再量按键到本机候选窗更新的时间、一段组字开始到候选窗挪到位的时间，对比同一段文字在“同步键盘语言”和“用这台 Mac 的输入法”下的数值。到 6.6.1 这些数值还没有量；lroel 实际用过，评价“正常，跟手”（6.2.1，2026-11-20）。

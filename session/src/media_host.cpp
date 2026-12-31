@@ -418,8 +418,9 @@ namespace {
 
 // `defaults write org.rdmachine.server ImeDebugLog -bool YES` (read when a
 // session starts): every position RDMachine Input reports, and every
-// composition message from the client, go to the log with milliseconds (no
-// text), to see why a candidate window moves.
+// composition message from the client, go to the log with milliseconds, to see
+// why a candidate window moves. No text, not which key it was, and of keys for a
+// password field nothing at all.
 bool ImeDebugLogWanted() {
   CFPreferencesAppSynchronize(CFSTR("org.rdmachine.server"));
   Boolean valid = false;
@@ -525,16 +526,10 @@ void MediaHost::OnImeKey(const ImeInput& in) {
     typed = ime_keys_.typed();
     ime_last_input_ = in.seq;
   }
-  if (ime_debug_) {
+  if (ime_debug_ && !secure) {
     static const char* kKeys[] = {"nothing in", "keys in", "typed as a key"};
-    std::string ev;
-    for (const ImeKeyEvent& e : in.events) {
-      ev += (ev.empty() ? "" : ",") + std::string(e.kind == RDA_INPUT_KEY_DOWN ? "down " : "up ") + std::to_string(e.code);
-    }
-    Log("ime debug " + Millis() + " client key " + std::to_string(in.key) + " ack=" + std::to_string(in.ack) +
-        (in.im ? " im" : " raw") + " field=" + (in.field ? (*in.field ? "yes" : "no") : "-") + " ev=" +
-        (ev.empty() ? "-" : ev) + " then=" + std::to_string(in.then.size()) + " here=" + (field_now ? "field" : "none") +
-        " -> " + (v.messages ? "messages, " : "") + kKeys[static_cast<int>(v.keys)] +
+    Log("ime debug " + Millis() + " " + DescribeForLog(in) + " here=" + (field_now ? "field" : "none") + " -> " +
+        (v.messages ? "messages, " : "") + kKeys[static_cast<int>(v.keys)] +
         (v.told ? " (told: back=" + std::to_string(back) + " typed=" + std::to_string(typed) + ")" : ""));
   }
   // The client hears it before anything else this key brings; one that may

@@ -30,6 +30,9 @@
 // Not thread-safe: the media host holds its lock around it.
 #include <cstdint>
 #include <optional>
+#include <string>
+
+#include "rdmachine/ime_wire.h"
 
 namespace rdm {
 
@@ -72,5 +75,10 @@ class ImeKeyJudge {
  private:
   uint64_t back_ = 0, typed_ = 0, judged_ = 0;
 };
+
+// A key as the server's debug log has it (ImeDebugLog): how it went over, never
+// which one it was. What was typed can be read back from the codes, passwords
+// too (6.6.0 to 7.6.0 wrote them).
+std::string DescribeForLog(const ImeInput& key);
 
 }  // namespace rdm

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <rdaccel/rdaccel.h>
 
 #include "rdmachine/session/ime_key_judge.h"
 
@@ -150,4 +151,16 @@ TEST(ImeKeyJudge, JudgedIsTheLastKeySeenEvenWhenNotUsed) {
   EXPECT_TRUE(j.OnKey(Raw(4, 0, false), true).told);
   ExpectDropped(j.OnKey(Raw(5, 0), true));
   EXPECT_EQ(j.judged(), 5u);
+}
+
+TEST(ImeKeyJudge, TheLogNeverSaysWhichKeyItWas) {
+  rdm::ImeInput a;
+  a.kind = rdm::ImeInput::Kind::kKey;
+  a.key = 7;
+  a.ack = 3;
+  a.events = {{RDA_INPUT_KEY_DOWN, 0x04, 0}, {RDA_INPUT_KEY_UP, 0x04, 0}};
+  rdm::ImeInput b = a;
+  b.events = {{RDA_INPUT_KEY_DOWN, 0x1D, RDA_MOD_SHIFT}, {RDA_INPUT_KEY_UP, 0x1D, 0}};
+  EXPECT_EQ(rdm::DescribeForLog(a), rdm::DescribeForLog(b));
+  EXPECT_EQ(rdm::DescribeForLog(a), "client key 7 ack=3 raw field=- ev=down,up then=0");
 }

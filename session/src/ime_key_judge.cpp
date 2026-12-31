@@ -1,5 +1,7 @@
 #include "rdmachine/session/ime_key_judge.h"
 
+#include <rdaccel/rdaccel.h>
+
 namespace rdm {
 
 ImeKeyJudge::Verdict ImeKeyJudge::OnKey(const Key& k, bool field_now) {
@@ -38,6 +40,16 @@ ImeKeyJudge::Verdict ImeKeyJudge::OnKey(const Key& k, bool field_now) {
   v.messages = !gone;
   v.keys = Keys::kAsSent;
   return v;
+}
+
+std::string DescribeForLog(const ImeInput& key) {
+  std::string events;
+  for (const ImeKeyEvent& e : key.events) {
+    events += (events.empty() ? "" : ",") + std::string(e.kind == RDA_INPUT_KEY_DOWN ? "down" : "up");
+  }
+  return "client key " + std::to_string(key.key) + " ack=" + std::to_string(key.ack) + (key.im ? " im" : " raw") +
+         " field=" + (key.field ? (*key.field ? "yes" : "no") : "-") + " ev=" + (events.empty() ? "-" : events) +
+         " then=" + std::to_string(key.then.size());
 }
 
 }  // namespace rdm
