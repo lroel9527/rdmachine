@@ -1,8 +1,7 @@
 #include "remote_window.h"
 
 #include "keyboard_grab.h"
-
-#include "upscaler_model.h"
+#include "picture_presenter.h"
 
 #include <deque>
 #include <iterator>
@@ -37,13 +36,6 @@ struct ImeHeldKey {
 };
 // Far more than can be under way: a key comes back within a network trip.
 constexpr size_t kImeKeysKept = 256;
-
-// `r` grown by `g` on each side, within a w x h picture (may come out empty).
-rda_rect Grown(const rda_rect& r, int32_t g, int32_t w, int32_t h) {
-  const int32_t x0 = std::max(0, r.x - g), y0 = std::max(0, r.y - g);
-  const int32_t x1 = std::min(w, r.x + r.w + g), y1 = std::min(h, r.y + r.h + g);
-  return rda_rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
-}
 
 }  // namespace
 
@@ -358,9 +350,9 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   std::chrono::steady_clock::time_point _connectedAt;
   // Input to screen: from a key, click or scroll sent on a still screen to
   // the next picture (what a user feels; rdaccel's remote_mac measures it so).
-  std::atomic<uint64_t> _lastFrameUs;      // decode thread writes
-  std::atomic<uint64_t> _inputPendingUs;   // 0 = none waiting
-  std::atomic<double> _responseMs;         // last measurement; < 0 = none yet
+  std::atomic<uint64_t> _lastFrameUs;  // decode thread writes
+  uint64_t _inputPendingUs;            // 0 = none waiting; main thread
+  double _responseMs;                  // last measurement; < 0 = none yet; main thread
 
   std::unique_ptr<rdm::RemoteSession> _session;  // main thread
   rda_viewer* _viewer;                           // _session's, while attached
@@ -370,30 +362,10 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   uint64_t _trafficBase;  // received by this window's earlier sessions (it reconnects in place)
   int32_t _lastX, _lastY;
 
-  // Two surfaces: the decode thread fills the one not on screen with what
-  // changed since it was last filled, the main thread shows it.
-  std::mutex _surfMu;
-  IOSurfaceRef _surf[2];
-  int32_t _surfW, _surfH;
-  std::vector<rda_rect> _owed[2];
-  int _front;
-  std::atomic<bool> _presentPending;
+  PicturePresenter* _picture;  // from the decode thread to _layer
   // View > 1 倍画面放大 (docs/upscaler.md): a 1x picture shown at exactly 2x
-  // is enlarged on the GPU into three surfaces of its own (one on screen, one
-  // on its way there, one to fill); _surf keeps the picture as it came.
-  // Under _surfMu, except the three atomics.
-  std::unique_ptr<PictureUpscaler> _upscaler;  // made on first use; none if this Mac cannot
-  BOOL _upscalerTried;
-  IOSurfaceRef _big[3];
-  std::vector<rda_rect> _bigOwed[3];  // what each lacks of the enlarged picture
-  int _bigShown;                      // the one on screen (-1: the picture as it came, or none)
-  int _bigSent[3];                    // shows on their way to the main thread
-  uint64_t _bigGen;                   // counts dropBig: shows of older surfaces count for nothing
-  std::vector<rda_rect> _redo;        // changed since the enlarged picture was brought up to date
-  int _upscaleDone;                   // what made the enlarged picture (-1: nothing yet)
-  std::atomic<int> _upscaleWanted;  // -1: the picture as it came; else an Upscaler (main thread sets it)
-  std::atomic<int> _upscaleUsed;    // what enlarged the last picture, for the statistics
-  std::atomic<double> _upscaleMs;   // and its GPU time
+  // is enlarged on the GPU, with this Upscaler; -1: shown as it came.
+  int _upscaleWanted;
   NSView* _statusDim;               // darkens the frozen picture behind the card
   NSVisualEffectView* _statusView;  // the card
   NSImageView* _statusIcon;
@@ -481,12 +453,11 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
 
 - (instancetype)initWithTitle:(NSString*)title {
   if (!(self = [super init])) return nil;
-  _front = -1;
-  _bigShown = -1;
-  _upscaleDone = -1;
   _upscaleWanted = -1;
-  _upscaleUsed = -1;
-  _upscaleMs = -1;
+  __weak RemoteWindowController* weakSelf = self;
+  _picture = [[PicturePresenter alloc] initWithShow:^(IOSurfaceRef picture, uint64_t came) {
+    [weakSelf show:picture came:came];
+  }];
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(updatePictureFilter)
                                              name:kUpscalerChanged
@@ -904,107 +875,11 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   }
   const Upscaler how = CurrentUpscaler();
   const int wanted = std::abs(ratio - 2) < 0.01 && how != Upscaler::kPixels ? static_cast<int>(how) : -1;
-  if (_upscaleWanted.exchange(wanted) != wanted) {
+  if (wanted != _upscaleWanted) {
+    _upscaleWanted = wanted;
     NSLog(@"picture at 2x enlarged with: %@", wanted < 0 ? @"nothing (as it came)" : UpscalerName(wanted));
-    [self repaintPicture:3];
+    [_picture enlargeWith:wanted];  // the one on screen too, without waiting for the next
   }
-}
-
-// Main thread: the picture on screen is shown again the way now wanted
-// (the menu changed, or the window left or reached exactly 2x), without
-// waiting for the next picture. A picture on its way first: try again.
-- (void)repaintPicture:(int)tries {
-  __weak RemoteWindowController* weakSelf = self;
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    RemoteWindowController* me = weakSelf;
-    if (!me || [me repaintNow] || tries <= 1) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-      [weakSelf repaintPicture:tries - 1];
-    });
-  });
-}
-
-// Any thread. NO: a picture is on its way, or one came and is not on screen.
-- (BOOL)repaintNow {
-  std::lock_guard<std::mutex> lock(_surfMu);
-  if (_front < 0 || !_surf[_front]) return YES;  // nothing to show yet
-  if (_presentPending.load() || !_redo.empty()) return NO;
-  const int wanted = _upscaleWanted.load();
-  int big = -1;
-  if (wanted >= 0) big = [self enlargeFrom:_front how:static_cast<Upscaler>(wanted)];
-  [self present:big >= 0 ? _big[big] : _surf[_front] back:-1 big:big];
-  return YES;
-}
-
-// Under _surfMu: the enlarged surfaces go (a new picture size, the session's end).
-- (void)dropBig {
-  for (auto& b : _big) {
-    if (b) CFRelease(b);
-    b = nullptr;
-  }
-  for (auto& o : _bigOwed) o.clear();
-  for (auto& n : _bigSent) n = 0;
-  _bigShown = -1;
-  ++_bigGen;
-  _redo.clear();
-  _upscaleDone = -1;
-}
-
-// Under _surfMu. Brings the enlarged picture up to date from _surf[src] (the
-// whole current picture) where it changed, with `how` whatever the size of
-// the change, and fills an enlarged surface that is neither on screen nor on
-// its way there: its index, or -1 (show the picture as it came).
-- (int)enlargeFrom:(int)src how:(Upscaler)how {
-  if (!_upscalerTried) {
-    _upscalerTried = YES;
-    _upscaler = PictureUpscaler::Create();
-    if (!_upscaler) NSLog(@"upscaler: not available on this Mac: pixels repeated");
-  }
-  if (!_upscaler || _surfW <= 0 || _surfH <= 0) return -1;
-  const rda_rect all{0, 0, _surfW, _surfH};
-  if (!_big[0]) {
-    for (auto& b : _big) b = MakeSurface(2 * _surfW, 2 * _surfH);
-    if (!_big[0] || !_big[1] || !_big[2]) {
-      [self dropBig];
-      return -1;
-    }
-    for (auto& o : _bigOwed) o.assign(1, all);
-    _upscaleDone = -1;
-  }
-  if (_upscaleDone != static_cast<int>(how)) _redo.assign(1, all);  // made some other way, or not yet
-  int dst = -1;
-  for (int i = 0; i < 3 && dst < 0; ++i) {
-    if (i != _bigShown && _bigSent[i] == 0) dst = i;
-  }
-  if (dst < 0) return -1;  // one on screen and at most one on its way: never
-  for (auto& o : _bigOwed) {
-    for (const auto& r : _redo) {
-      const rda_rect g = Grown(r, upscaler::kReach, _surfW, _surfH);
-      if (g.w > 0 && g.h > 0) Owe(o, g, _surfW, _surfH);
-    }
-  }
-  const auto t0 = std::chrono::steady_clock::now();
-  if (!_upscaler->Run(how, _surf[src], _redo, _big[dst], _bigOwed[dst])) return -1;
-  _upscaleMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  _upscaleUsed = static_cast<int>(how);
-  _bigOwed[dst].clear();
-  _redo.clear();
-  _upscaleDone = static_cast<int>(how);
-  return dst;
-}
-
-// Under _surfMu: hands `s` to the main thread to show. `back`: the 1x surface
-// just filled (-1: a picture shown again); `big`: the enlarged surface `s` is.
-- (void)present:(IOSurfaceRef)s back:(int)back big:(int)big {
-  if (big >= 0) ++_bigSent[big];
-  CFRetain(s);
-  const uint64_t gen = _bigGen;
-  __weak RemoteWindowController* weakSelf = self;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    RemoteWindowController* me = weakSelf;
-    if (me) [me show:s back:back big:big gen:gen];
-    CFRelease(s);
-  });
 }
 
 - (void)requestDesktop {
@@ -1162,14 +1037,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   if (_extraIndex < 0) [self closeExtras];
   if (_cursorImage) CGImageRelease(_cursorImage);
   _cursorImage = nullptr;
-  std::lock_guard<std::mutex> lock(_surfMu);
-  for (auto& s : _surf) {
-    if (s) CFRelease(s);
-    s = nullptr;
-  }
-  [self dropBig];
-  if (_upscaler) _upscaler->Reset();
-  _upscaleUsed = -1;
+  [_picture clear];
 }
 
 - (void)dealloc {
@@ -1997,8 +1865,8 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   if (shown && r.text_mode) [lines addObject:@"省流量"];
   // How the 1x picture on this Retina screen is enlarged, and the GPU time
   // the last picture took: only while it is enlarged.
-  if (_upscaleWanted.load() >= 0 && _upscaleUsed.load() >= 0) {
-    add(@"upscale", [NSString stringWithFormat:@"放大 %@ %.1f ms", UpscalerName(_upscaleWanted.load()), _upscaleMs.load()]);
+  if (_picture.enlargedWith >= 0) {
+    add(@"upscale", [NSString stringWithFormat:@"放大 %@ %.1f ms", UpscalerName(_picture.enlargedWith), _picture.enlargeMs]);
   }
   // Not a field either: the input menu is greyed out and nothing here says why.
   _secureInputHolder = SecureInputHolder() == getpid() ? ReleaseSecureInput() : SecureInputHolder();
@@ -2006,8 +1874,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
     [lines addObject:[NSString stringWithFormat:@"输入法被 %@ 拦住", DescribeProcess(_secureInputHolder)]];
   }
   add(@"input", r.input_source.empty() ? @"输入法 –" : NS(r.input_source));
-  const double response = _responseMs.load();
-  add(@"response", response < 0 ? @"操作到画面 –" : [NSString stringWithFormat:@"操作到画面 %.0f ms", response]);
+  add(@"response", _responseMs < 0 ? @"操作到画面 –" : [NSString stringWithFormat:@"操作到画面 %.0f ms", _responseMs]);
   if ([on containsObject:@"audio"]) [lines addObject:[self audioLine:r]];
   if (lines.count == 0) {
     _statsLayer.hidden = YES;
@@ -2117,7 +1984,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
     // Only on a still screen (no picture for 150 ms): otherwise the next
     // picture may be one that was on its way anyway.
     const uint64_t now = rda_now_us();
-    if (_inputPendingUs.load() == 0 && now - _lastFrameUs.load() > 150'000) _inputPendingUs = now;
+    if (_inputPendingUs == 0 && now - _lastFrameUs.load() > 150'000) _inputPendingUs = now;
   }
   if (_extraIndex >= 0 ? !_extraLive : !_viewer) return YES;
   switch (ev.kind) {
@@ -2210,83 +2077,24 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   _releasing = NO;
 }
 
-// Decode thread. Copies what changed into the surface that is not on screen
-// and hands it to the main thread; while the main thread is still busy with
-// the previous one, only remembers what changed.
+// Decode thread.
 - (void)frame:(const rda_image*)img changed:(const rda_rect*)changed count:(size_t)count {
   _lastFrameUs = rda_now_us();
-  std::unique_lock<std::mutex> lock(_surfMu);
-  if (img->width != _surfW || img->height != _surfH || !_surf[0]) {
-    for (auto& s : _surf) {
-      if (s) CFRelease(s);
-      s = MakeSurface(img->width, img->height);
-    }
-    _surfW = img->width;
-    _surfH = img->height;
-    _owed[0].assign(1, rda_rect{0, 0, img->width, img->height});
-    _owed[1] = _owed[0];
-    _front = -1;
-    [self dropBig];
-    if (!_surf[0] || !_surf[1]) return;
-  } else {
-    for (auto& o : _owed) {
-      if (count == 0) Owe(o, rda_rect{0, 0, img->width, img->height}, img->width, img->height);
-      for (size_t i = 0; i < count; ++i) Owe(o, changed[i], img->width, img->height);
-    }
-  }
-  if (count == 0) Owe(_redo, rda_rect{0, 0, img->width, img->height}, img->width, img->height);
-  for (size_t i = 0; i < count; ++i) Owe(_redo, changed[i], img->width, img->height);
-  if (_presentPending.exchange(true)) return;
-  const int back = _front == 0 ? 1 : 0;
-  IOSurfaceRef s = _surf[back];
-  IOSurfaceLock(s, 0, nullptr);
-  auto* dst = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(s));
-  const size_t dst_stride = IOSurfaceGetBytesPerRow(s);
-  for (const auto& r0 : _owed[back]) {
-    const int32_t x0 = std::clamp(r0.x, 0, img->width), y0 = std::clamp(r0.y, 0, img->height);
-    const int32_t x1 = std::clamp(r0.x + r0.w, 0, img->width), y1 = std::clamp(r0.y + r0.h, 0, img->height);
-    if (x1 <= x0) continue;
-    for (int32_t y = y0; y < y1; ++y) {
-      std::memcpy(dst + static_cast<size_t>(y) * dst_stride + static_cast<size_t>(x0) * 4,
-                  img->data + static_cast<size_t>(y) * img->stride + static_cast<size_t>(x0) * 4,
-                  static_cast<size_t>(x1 - x0) * 4);
-    }
-  }
-  _owed[back].clear();
-  IOSurfaceUnlock(s, 0, nullptr);
-  // The surface just filled is the whole current picture: enlarge it if wanted.
-  const int wanted = _upscaleWanted.load();
-  int big = -1;
-  if (wanted >= 0) {
-    big = [self enlargeFrom:back how:static_cast<Upscaler>(wanted)];
-  } else {
-    _redo.clear();
-    _upscaleDone = -1;
-  }
-  [self present:big >= 0 ? _big[big] : s back:back big:big];
+  [_picture frame:img changed:changed count:count];
 }
 
-// Main thread. `back`: the 1x surface the decode thread filled (-1 for a
-// picture shown again); `big`: which enlarged surface `s` is (-1: none).
-- (void)show:(IOSurfaceRef)s back:(int)back big:(int)big gen:(uint64_t)gen {
+// Main thread, from _picture.
+- (void)show:(IOSurfaceRef)picture came:(uint64_t)came {
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  _layer.contents = (__bridge id)s;
+  _layer.contents = (__bridge id)picture;
   [CATransaction commit];
-  {
-    std::lock_guard<std::mutex> l(_surfMu);
-    if (back >= 0) _front = back;
-    if (gen == _bigGen) {
-      if (big >= 0) --_bigSent[big];
-      _bigShown = big;
-    }
-  }
-  if (back >= 0) {
-    _presentPending = false;
-    // Input to screen counts until the picture is in the layer: its copy and
-    // enlargement included (7.2.0; it used to stop when the picture arrived).
-    const uint64_t pending = _inputPendingUs.exchange(0), now = rda_now_us();
-    if (pending != 0 && now > pending) _responseMs = static_cast<double>(now - pending) / 1000.0;
+  // Input to screen counts until the picture is in the layer: its copy and
+  // enlargement included (7.2.0; it used to stop when the picture arrived).
+  // One that came before the input is no answer to it.
+  if (_inputPendingUs != 0 && came >= _inputPendingUs) {
+    _responseMs = static_cast<double>(rda_now_us() - _inputPendingUs) / 1000.0;
+    _inputPendingUs = 0;
   }
 }
 

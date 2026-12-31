@@ -1,5 +1,6 @@
-add_executable(rdm_client_tests test_upscaler.mm test_window_upscale.mm test_window_input.mm test_stats_fields.mm
-  test_keyboard_grab.mm ../remote_window.mm ../client_support.mm ../keyboard_grab.mm ../input_source_icon.mm)
+add_executable(rdm_client_tests test_upscaler.mm test_picture_presenter.mm test_window_upscale.mm test_window_input.mm
+  test_connections.mm test_stats_fields.mm test_keyboard_grab.mm ../connections.mm ../remote_window.mm
+  ../picture_presenter.mm ../client_support.mm ../keyboard_grab.mm ../input_source_icon.mm)
 target_compile_options(rdm_client_tests PRIVATE -fobjc-arc)
 target_include_directories(rdm_client_tests PRIVATE ${PROJECT_SOURCE_DIR}/client)
 target_link_libraries(rdm_client_tests PRIVATE rdm_upscaler rdmachine::session GTest::gtest_main

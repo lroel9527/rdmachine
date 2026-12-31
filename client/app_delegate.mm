@@ -1,6 +1,7 @@
 #include "app_delegate.h"
 
 #include "client_support.h"
+#include "connections.h"
 #include "keyboard_grab.h"
 #include "remote_window.h"
 
@@ -107,26 +108,6 @@ using namespace rdmclient;
 
 @end
 
-// One connection being made. Several can be under way at once (a window
-// connecting again after a drop while the user connects to another
-// computer); each carries what it needs, nothing is read back from the form.
-@interface ConnectAttempt : NSObject {
- @public
-  std::string key, user, password;  // remembered once it works (SaveLogin)
-}
-@property(nonatomic, strong) RemoteWindowController* remote;
-@property(nonatomic) BOOL reused;     // into a window that is already open (a reconnect)
-@property(nonatomic) BOOL automatic;  // with a saved login rather than from the form
-@property(nonatomic) BOOL cancelled;  // the user gave up on it: whatever comes back is dropped
-@property(nonatomic, copy) NSString* target;
-@end
-
-@implementation ConnectAttempt
-- (void)dealloc {
-  std::fill(password.begin(), password.end(), '\0');
-}
-@end
-
 @interface AppDelegate ()
 - (RemoteWindowController*)windowForTarget:(NSString*)target;
 - (RemoteWindowController*)frontRemote;
@@ -137,7 +118,6 @@ using namespace rdmclient;
   NSWindow* _machinesWindow;
   NSTableView* _machinesTable;
   NSButton* _machinesConnect;
-  NSProgressIndicator* _machinesSpinner;
   NSArray<NSDictionary*>* _machines;
   // What the table shows: the computers, with a header row (@{@"header":
   // name, @"count": n}) before each group when the list is grouped.
@@ -154,7 +134,7 @@ using namespace rdmclient;
   NSButton* _noticeAction;
   NSString* _noticeTarget;
   // Which listed computers answered on their control port lately (target ->
-  // @YES/@NO); probed every 15 seconds while the app runs.
+  // @YES/@NO); probed when the list opens and every 15 seconds while it shows.
   NSMutableDictionary<NSString*, NSNumber*>* _online;
   NSMutableSet<NSString*>* _probing;
   NSTimer* _probeTimer;
@@ -218,6 +198,12 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
   };
   write(_machinesWindow, [dir stringByAppendingPathComponent:@"list.png"]);
+  RemoteWindowController* demo = [[RemoteWindowController alloc] initWithTitle:@"Mac mini（10.0.0.3）"];
+  [_attempts addObject:[[ConnectAttempt alloc] initTo:@"10.0.0.3" into:demo]];
+  [self refreshRows];
+  write(_machinesWindow, [dir stringByAppendingPathComponent:@"list-connecting.png"]);
+  [_attempts removeAllObjects];
+  [self refreshRows];
   {
     // Aliases and groups, the list grouped.
     NSMutableArray* grouped = [NSMutableArray array];
@@ -246,7 +232,6 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   }
   [self showNotice:@"与 Mac mini 的连接已断开" detail:@"那台 Mac 的服务停止了。" target:@"10.0.0.3" warning:NO];
   write(_machinesWindow, [dir stringByAppendingPathComponent:@"list-notice.png"]);
-  RemoteWindowController* demo = [[RemoteWindowController alloc] initWithTitle:@"Mac mini（10.0.0.3）"];
   [demo.window setContentSize:NSMakeSize(900, 560)];
   [demo showStatus:@"正在重新连接"
             detail:@"和那台 Mac 的连接断了，正在自动重新连接。"
@@ -323,7 +308,6 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   [v addSubview:_connectButton];
 
   [_connectWindow center];
-  _connectWindow.delegate = self;  [_connectWindow center];
   _connectWindow.delegate = self;  // closing the form goes back to the list
   [self buildMachinesWindow];
   for (NSString* a in NSProcessInfo.processInfo.arguments) {
@@ -348,16 +332,15 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       host = a;
     }
   }
-  BOOL started = NO;
-  if (host) {
-    _host.stringValue = host;
-  } else if (!(NSEvent.modifierFlags & NSEventModifierFlagOption) && ![self anotherCopyRunning]) {
-    // Straight back to the last computer with its remembered login; hold
-    // Option while opening the app to get the list instead.
+  if (host) _host.stringValue = host;
+  [self showMachines];
+  if (!host && !(NSEvent.modifierFlags & NSEventModifierFlagOption) && ![self anotherCopyRunning]) {
+    // Straight back to the last computer with its remembered login; its row
+    // says so until its window is there. Hold Option while opening the app to
+    // stay in the list instead.
     NSArray* machines = LoadMachines();
-    if (machines.count > 0) started = [self connectWithSavedLoginTo:machines[0][@"target"] remote:nil];
+    if (machines.count > 0) [self connectWithSavedLoginTo:machines[0][@"target"] remote:nil];
   }
-  if (!started) [self showMachines];
 }
 
 // Another copy of this app runs already (opened with open -n, say): it has
@@ -375,6 +358,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 
 // The list; the new-computer form when there is nothing in it yet.
 - (void)showMachines {
+  if (!_machinesWindow.visible) [_online removeAllObjects];  // known from when it was last open
   [self reloadMachines];
   if (_machines.count == 0) {
     [self showConnectWindow];
@@ -383,6 +367,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   [_connectWindow orderOut:nil];
   [_machinesWindow makeKeyAndOrderFront:nil];
   [_machinesWindow makeFirstResponder:_machinesTable];
+  [self probeMachines];
 }
 
 // The form, for a new computer or one whose password is needed.
@@ -406,9 +391,9 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   // The form closed without connecting (Cancel): a connection it started is
   // given up, and it is back to the list.
   for (ConnectAttempt* a in _attempts) {
-    if (!a.reused) a.cancelled = YES;
+    if (!a.automatic) [a cancel];
   }
-  [self updateBusy];
+  [self attemptsChanged];
   if (LoadMachines().count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
       [self showMachines];
@@ -536,7 +521,6 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   [_notice addSubview:close];
   [v addSubview:_notice];
 
-  _machinesSpinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];  // kept for setBusy
   _machinesConnect = [NSButton buttonWithTitle:@"连接" target:self action:@selector(connectSelected:)];
   _machinesConnect.keyEquivalent = @"\r";  // Return connects the selected row
   _machinesConnect.frame = NSMakeRect(-200, -200, 10, 10);
@@ -547,11 +531,11 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   _probing = [NSMutableSet set];
   _probeTimer = [NSTimer scheduledTimerWithTimeInterval:15 target:self selector:@selector(probeMachines) userInfo:nil repeats:YES];
   _refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(refreshMachines) userInfo:nil repeats:YES];
-  [self probeMachines];
 }
 
-// Every 15 seconds: which listed computers (not connected right now) answer.
+// Which listed computers (not connected right now) answer, for the list's rows.
 - (void)probeMachines {
+  if (!_machinesWindow.visible) return;
   for (NSDictionary* m in LoadMachines()) {
     NSString* target = m[@"target"];
     if ([self windowForTarget:target] || [_probing containsObject:target]) continue;
@@ -592,16 +576,16 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 }
 
 - (void)updateMachinesSummary {
-  int live = 0, retrying = 0;
-  for (RemoteWindowController* r in _remotes) {
-    if (r.isLive) ++live;
-    else ++retrying;
-  }
-  NSMutableArray* parts = [NSMutableArray array];
-  [parts addObject:[NSString stringWithFormat:@"%lu 台电脑", static_cast<unsigned long>(_machines.count)]];
-  if (live) [parts addObject:[NSString stringWithFormat:@"已连接 %d 台", live]];
-  if (retrying) [parts addObject:[NSString stringWithFormat:@"正在重连 %d 台", retrying]];
+  NSArray* parts = @[ [NSString stringWithFormat:@"%lu 台电脑", static_cast<unsigned long>(_machines.count)] ];
+  parts = [parts arrayByAddingObjectsFromArray:DescribeCounts([self connectionCounts])];
   _machinesSummary.stringValue = [parts componentsJoinedByString:@" · "];
+}
+
+- (ConnectionCounts)connectionCounts {
+  ConnectionCounts c;
+  for (RemoteWindowController* r in _remotes) ++(r.isLive ? c.live : c.retrying);
+  for (ConnectAttempt* a in _attempts) c.connecting += !a.cancelled && !a.reused;
+  return c;
 }
 
 // The notice bar: `target` (may be nil) is what "重新连接" connects to.
@@ -638,23 +622,36 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 - (void)noticeReconnect:(id)sender {
   NSString* target = _noticeTarget;
   [self hideNotice:nil];
-  if (target.length == 0 || [self connectingTo:target]) return;
+  if (target.length == 0) return;
   if (RemoteWindowController* open = [self windowForTarget:target]) {
     [open.window makeKeyAndOrderFront:nil];
     return;
   }
+  if (AttemptTo(_attempts, target)) return;
   if (![self connectWithSavedLoginTo:target remote:nil]) {
     _host.stringValue = target;
     [self showConnectWindow];
   }
 }
 
-// The row's button: the window of a connected computer, or connect.
+// The row's button: the window of a connected computer, connect, or give up
+// the connection being made.
 - (void)rowAction:(NSButton*)sender {
   const NSInteger row = [_machinesTable rowForView:sender];
-  if (![self machineAtRow:row]) return;
+  NSDictionary* m = [self machineAtRow:row];
+  if (!m) return;
   [_machinesTable selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(row)] byExtendingSelection:NO];
-  [self connectSelected:nil];
+  if (![self giveUpOn:m[@"target"]]) [self connectSelected:nil];
+}
+
+// Ends the connection being made to a computer that has no window yet. NO:
+// there is none.
+- (BOOL)giveUpOn:(NSString*)target {
+  ConnectAttempt* attempt = AttemptTo(_attempts, target);
+  if (!attempt || attempt.reused) return NO;
+  [attempt cancel];
+  [self attemptsChanged];
+  return YES;
 }
 
 - (void)reloadMachines {
@@ -768,35 +765,11 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   cell.name.stringValue = MachineTitle(m);
   // An alias hides the server's own name: keep that one at hand.
   cell.name.toolTip = [m[@"alias"] length] && [m[@"name"] length] ? [@"服务端名称：" stringByAppendingString:m[@"name"]] : nil;
-  NSString* user = [m[@"user"] length] ? m[@"user"] : @"–";
-  RemoteWindowController* open = [self windowForTarget:target];
-  if (open && open.isLive) {
-    [cell setStatus:@"已连接" tint:NSColor.systemGreenColor];
-    cell.detail.stringValue = [NSString stringWithFormat:@"%@ · %@ · %@", target, user, [open liveDetail]];
-    cell.action.title = @"显示窗口";
-  } else if (open) {
-    const int64_t down = open.reconnectingSince ? static_cast<int64_t>(-open.reconnectingSince.timeIntervalSinceNow) : 0;
-    [cell setStatus:@"正在重连…" tint:NSColor.systemOrangeColor];
-    cell.detail.stringValue = [NSString stringWithFormat:@"%@ · %@ · 断开 %@，最多重试 2 分钟", target, user, DurationText(down)];
-    cell.action.title = @"显示窗口";
-  } else {
-    NSNumber* up = _online[target];
-    if (!up) [cell setStatus:@"" tint:nil];
-    else if (up.boolValue) [cell setStatus:@"在线" tint:NSColor.systemBlueColor];
-    else [cell setStatus:@"离线" tint:nil];
-    NSString* when = @"";
-    if ([m[@"last"] isKindOfClass:NSDate.class]) {
-      NSRelativeDateTimeFormatter* f = [[NSRelativeDateTimeFormatter alloc] init];
-      f.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
-      NSDate* last = m[@"last"];
-      when = -last.timeIntervalSinceNow < 60
-                 ? @"上次 刚刚"
-                 : [@"上次 " stringByAppendingString:[f localizedStringForDate:last relativeToDate:NSDate.date]];
-    }
-    NSString* saved = HasSavedLogin(target) ? @"已保存密码" : @"需要密码";
-    cell.detail.stringValue = [NSString stringWithFormat:@"%@ · %@%@%@ · %@", target, user, when.length ? @" · " : @"", when, saved];
-    cell.action.title = @"连接";
-  }
+  const MachineRow says =
+      DescribeMachine(m, [self windowForTarget:target], AttemptTo(_attempts, target), _online[target]);
+  [cell setStatus:says.status tint:says.tint];
+  cell.detail.stringValue = says.detail;
+  cell.action.title = says.action;
   cell.needsLayout = YES;
 }
 
@@ -824,12 +797,13 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 
 - (void)connectSelected:(id)sender {
   NSDictionary* m = [self chosenMachine];
-  if (!m || [self connectingTo:m[@"target"]]) return;
+  if (!m) return;
   if (RemoteWindowController* open = [self windowForTarget:m[@"target"]]) {
     [_machinesWindow orderOut:nil];
     [open.window makeKeyAndOrderFront:nil];  // already connected: no second session to the same Mac
     return;
   }
+  if (AttemptTo(_attempts, m[@"target"])) return;  // (its row says so)
   if ([self connectWithSavedLoginTo:m[@"target"] remote:nil]) return;
   // No saved password: the form, filled in, asking only for the password.
   _host.stringValue = m[@"target"];
@@ -849,6 +823,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 - (void)removeMachine:(id)sender {
   NSDictionary* m = [self chosenMachine];
   if (!m) return;
+  [self giveUpOn:m[@"target"]];  // connected, it would be back in the list
   // Its password and its remembered fingerprint go too: next time it is a
   // new computer.
   const std::string key = MachineKey(m[@"target"]);
@@ -960,35 +935,28 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   // Closed meanwhile, or connected again already (an attempt that was under
   // way when "立即重试" was pressed).
   if (remote.closed || ![_remotes containsObject:remote] || remote.isLive) return;
-  if ([self attemptForRemote:remote]) return;  // one is under way: when it fails, the next is scheduled
+  if (AttemptInto(_attempts, remote)) return;  // one is under way: when it fails, the next is scheduled
   if (![self connectWithSavedLoginTo:remote.target remote:remote]) {
     [remote.window close];
     [self alert:@"连接已断开" text:@"连接断了，而且没有保存的密码可以用来重新连接。"];
   }
 }
 
-- (ConnectAttempt*)attemptForRemote:(RemoteWindowController*)remote {
-  for (ConnectAttempt* a in _attempts) {
-    if (a.remote == remote && !a.cancelled) return a;
-  }
-  return nil;
-}
-
-// A connection to `target` is being made (not counting ones given up).
-- (BOOL)connectingTo:(NSString*)target {
-  const std::string key = MachineKey(target);
-  for (ConnectAttempt* a in _attempts) {
-    if (!a.cancelled && !key.empty() && a->key == key) return YES;
-  }
-  return NO;
-}
-
-// The form and the list are busy while a connection the user started is
-// under way; a window reconnecting by itself does not block them.
-- (void)updateBusy {
+// One began, ended or was given up: what shows of it does so at once. The form
+// is busy with the connection it started itself; those made from the list and
+// windows connecting again do not block it.
+- (void)attemptsChanged {
   BOOL busy = NO;
-  for (ConnectAttempt* a in _attempts) busy = busy || (!a.reused && !a.cancelled);
-  [self setBusy:busy];
+  for (ConnectAttempt* a in _attempts) busy = busy || (!a.automatic && !a.cancelled);
+  _connectButton.enabled = !busy;
+  _host.enabled = !busy;
+  if (busy) {
+    [_spinner startAnimation:nil];
+  } else {
+    [_spinner stopAnimation:nil];
+  }
+  [self refreshMachines];
+  [self updateStatusItem];
 }
 
 - (void)connectToAnother:(id)sender {
@@ -1074,9 +1042,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 }
 
 - (void)toggleTextMode:(NSMenuItem*)item {
-  const bool on = !TextMode();
-  [NSUserDefaults.standardUserDefaults setBool:on forKey:kTextModeKey];
-  item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+  [NSUserDefaults.standardUserDefaults setBool:!TextMode() forKey:kTextModeKey];
   [NSNotificationCenter.defaultCenter postNotificationName:kTextModeChanged object:nil];
 }
 
@@ -1086,16 +1052,12 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 }
 
 - (void)togglePlaySound:(NSMenuItem*)item {
-  const bool on = !PlaySound();
-  [NSUserDefaults.standardUserDefaults setBool:on forKey:kPlaySoundKey];
-  item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+  [NSUserDefaults.standardUserDefaults setBool:!PlaySound() forKey:kPlaySoundKey];
   [NSNotificationCenter.defaultCenter postNotificationName:kPlaySoundChanged object:nil];
 }
 
 - (void)toggleTextModeStandardResolution:(NSMenuItem*)item {
-  const bool on = !TextModeStandardResolution();
-  [NSUserDefaults.standardUserDefaults setBool:on forKey:kTextModeStandardResolutionKey];
-  item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+  [NSUserDefaults.standardUserDefaults setBool:!TextModeStandardResolution() forKey:kTextModeStandardResolutionKey];
   [NSNotificationCenter.defaultCenter postNotificationName:kTextModeChanged object:nil];
 }
 
@@ -1114,9 +1076,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 }
 
 - (void)toggleUseAllDisplays:(NSMenuItem*)item {
-  const bool on = !UseAllDisplays();
-  [NSUserDefaults.standardUserDefaults setBool:on forKey:kUseAllDisplaysKey];
-  item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+  [NSUserDefaults.standardUserDefaults setBool:!UseAllDisplays() forKey:kUseAllDisplaysKey];
   [NSNotificationCenter.defaultCenter postNotificationName:kUseAllDisplaysChanged object:nil];
 }
 
@@ -1165,9 +1125,8 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 // The icon (unless the ring is up) and the menu, as things are now.
 - (void)updateStatusItem {
   if (_ringStep < 0) {
-    NSUInteger live = 0;
-    for (RemoteWindowController* r in _remotes) live += r.isLive ? 1 : 0;
-    NSString* symbol = live > 0 ? @"macwindow.on.rectangle" : @"macwindow";
+    const ConnectionCounts counts = [self connectionCounts];
+    NSString* symbol = StatusSymbol(counts);
     if (![symbol isEqualToString:_statusSymbol]) {
       _statusSymbol = symbol;
       NSImage* img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"RDMachine"];
@@ -1175,9 +1134,8 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       _statusItem.button.image = img;
       _statusItem.button.title = img ? @"" : @"RD";
     }
-    _statusItem.button.toolTip = live == 0   ? @"RDMachine：没有连接"
-                                 : live == 1 ? @"RDMachine：已连接 1 台电脑"
-                                             : [NSString stringWithFormat:@"RDMachine：已连接 %lu 台电脑", (unsigned long)live];
+    NSString* says = [DescribeCounts(counts) componentsJoinedByString:@" · "];
+    _statusItem.button.toolTip = [@"RDMachine：" stringByAppendingString:says.length ? says : @"没有连接"];
   } else {
     _statusItem.button.toolTip = @(rdm::DescribeFileReceive(rdm::CurrentFileReceive()).c_str());
   }
@@ -1199,7 +1157,12 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     add(@(rdm::DescribeFileReceive(p).c_str()), nullptr);
     [_statusMenu addItem:NSMenuItem.separatorItem];
   }
-  if (_remotes.count == 0) add(@"没有连接", nullptr);
+  const ConnectionCounts counts = [self connectionCounts];
+  if (_remotes.count == 0 && counts.connecting == 0) add(@"没有连接", nullptr);
+  for (ConnectAttempt* a in _attempts) {
+    if (a.cancelled || a.reused) continue;  // (a window connecting again has its own line)
+    add([NSString stringWithFormat:@"%@ — 正在连接…", [self titleOf:a.target]], @selector(showMachinesFromStatus:));
+  }
   for (RemoteWindowController* r in _remotes) {
     NSString* name = r.serverName ?: r.target ?: @"?";
     NSString* state = r.isLive ? [r liveDetail] : r.reconnectingSince ? @"正在重新连接…" : @"未连接";
@@ -1212,6 +1175,15 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   [_statusMenu addItem:NSMenuItem.separatorItem];
   NSMenuItem* quit = [_statusMenu addItemWithTitle:@"退出 rdmachine" action:@selector(terminate:) keyEquivalent:@""];
   quit.target = NSApp;
+}
+
+// The name a computer has in the list, else its address.
+- (NSString*)titleOf:(NSString*)target {
+  const std::string key = MachineKey(target);
+  for (NSDictionary* m in LoadMachines()) {
+    if (MachineKey(m[@"target"]) == key) return MachineTitle(m);
+  }
+  return target;
 }
 
 - (void)showRemoteFromStatus:(NSMenuItem*)item {
@@ -1263,7 +1235,6 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   fs.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
   NSMenuItem* all = [view addItemWithTitle:@"全屏时使用所有显示器" action:@selector(toggleUseAllDisplays:) keyEquivalent:@""];
   all.target = self;
-  all.state = UseAllDisplays() ? NSControlStateValueOn : NSControlStateValueOff;
   all.toolTip = @"全屏时，这台 Mac 的每块屏幕都对应那台 Mac 上的一块显示器（扩展桌面），按这里屏幕的排列放好。";
   NSMenuItem* grab = [view addItemWithTitle:@"全屏时系统快捷键发给对方" action:@selector(toggleGrabShortcuts:) keyEquivalent:@""];
   grab.target = self;
@@ -1278,14 +1249,12 @@ static NSTextField* Label(NSString* text, NSRect frame) {
                                          action:@selector(toggleTextMode:)
                                   keyEquivalent:@""];
   textMode.target = self;
-  textMode.state = TextMode() ? NSControlStateValueOn : NSControlStateValueOff;
   textMode.toolTip = @"画面和平时一样，流量更少：静止和正在输入的文字用更紧凑的方式发送（颜色略少）；滚动和视频照常，省得少些。";
   NSMenuItem* textRes = [view addItemWithTitle:@"省流量时用标准分辨率（1 倍）"
                                         action:@selector(toggleTextModeStandardResolution:)
                                  keyEquivalent:@""];
   textRes.target = self;
   textRes.indentationLevel = 1;
-  textRes.state = TextModeStandardResolution() ? NSControlStateValueOn : NSControlStateValueOff;
   textRes.toolTip = @"开着省流量时，用 1 倍的桌面代替 Retina（2 倍）：像素只有四分之一，流量少很多；字会粗糙一些。";
   // How that 1x desktop is enlarged on a Retina screen (docs/upscaler.md).
   NSMenuItem* upItem = [view addItemWithTitle:@"1 倍画面放大" action:nil keyEquivalent:@""];
@@ -1305,13 +1274,11 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     NSMenuItem* item = [up addItemWithTitle:u.title action:@selector(setUpscaler:) keyEquivalent:@""];
     item.target = self;
     item.tag = static_cast<NSInteger>(u.how);
-    item.state = CurrentUpscaler() == u.how ? NSControlStateValueOn : NSControlStateValueOff;
     item.toolTip = u.tip;
   }
   upItem.submenu = up;
   NSMenuItem* sound = [view addItemWithTitle:@"播放远程电脑的声音" action:@selector(togglePlaySound:) keyEquivalent:@""];
   sound.target = self;
-  sound.state = PlaySound() ? NSControlStateValueOn : NSControlStateValueOff;
   sound.toolTip = @"那台 Mac 放的声音在这里播放（那台 Mac 自己默认不出声）。关掉后这次连接不再传声音，以后的连接也不要声音。";
   [view addItem:NSMenuItem.separatorItem];
   [view addItemWithTitle:@"按分组显示电脑" action:@selector(toggleGrouped:) keyEquivalent:@""].target = self;
@@ -1363,24 +1330,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     NSMenuItem* item = [ime addItemWithTitle:in.title action:@selector(setInputMode:) keyEquivalent:@""];
     item.target = self;
     item.tag = static_cast<NSInteger>(in.mode);
-    item.state = CurrentInputMode() == in.mode ? NSControlStateValueOn : NSControlStateValueOff;
     item.toolTip = in.tip;
   }
   imeItem.submenu = ime;
   NSApp.mainMenu = bar;
-}
-
-- (void)setBusy:(BOOL)busy {
-  _connectButton.enabled = !busy;
-  _host.enabled = !busy;
-  _machinesConnect.enabled = !busy;
-  if (busy) {
-    [_spinner startAnimation:nil];
-    [_machinesSpinner startAnimation:nil];
-  } else {
-    [_spinner stopAnimation:nil];
-    [_machinesSpinner stopAnimation:nil];
-  }
 }
 
 - (void)alert:(NSString*)title text:(NSString*)text {
@@ -1471,7 +1424,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       [open.window makeKeyAndOrderFront:nil];
       return YES;
     }
-    if ([self connectingTo:target]) return YES;
+    if (ConnectAttempt* underWay = AttemptTo(_attempts, target)) {
+      if (automatic) return YES;
+      [underWay cancel];  // the login just typed into the form counts
+    }
   }
 
   rdm::RemoteSession::Options opts;
@@ -1479,19 +1435,21 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   opts.control.port = port;
   opts.control.client_name = NSHost.currentHost.localizedName.UTF8String ?: "Mac";
   opts.control.auth = auth;
-  ConnectAttempt* attempt = [[ConnectAttempt alloc] init];
+  // The window exists before the session starts: pictures may arrive while
+  // Start() is still waiting for the connection to settle.
+  // A reconnect goes into the window that is already there.
+  NSString* hostName = NS(host);
+  RemoteWindowController* remote = reuse ?: [[RemoteWindowController alloc] initWithTitle:hostName];
+  ConnectAttempt* attempt = [[ConnectAttempt alloc] initTo:target into:remote];
   attempt->key = rdm::KnownHosts::Key(host, port);
   attempt->user = auth.username;
-  // Remembered once it works (connectFinished).
   attempt->password = auth.password;
-  attempt.target = target;
   attempt.reused = reuse != nil;
   attempt.automatic = automatic;
 
   auto changed = std::make_shared<bool>(false);
   __weak AppDelegate* weakSelf = self;
-  NSString* hostName = NS(host);
-  opts.control.trust_server = rdm::TrustWithKnownHosts(
+  opts.control.trust_server = [attempt trusting:rdm::TrustWithKnownHosts(
       _knownHosts.get(), rdm::KnownHosts::Key(host, port),
       [weakSelf, hostName](const std::string& fp) {
         AppDelegate* me = weakSelf;
@@ -1503,13 +1461,8 @@ static NSTextField* Label(NSString* text, NSRect frame) {
         return me && [me askTrustChanged:hostName
                                      old:NS(rdm::FormatFingerprint(old_fp))
                                      now:NS(rdm::FormatFingerprint(new_fp))];
-      });
+      })];
 
-  // The window exists before the session starts: pictures may arrive while
-  // Start() is still waiting for the connection to settle.
-  // A reconnect goes into the window that is already there.
-  RemoteWindowController* remote = reuse ?: [[RemoteWindowController alloc] initWithTitle:hostName];
-  attempt.remote = remote;
   // Ask for a desktop made for this window: its pixels, its HiDPI scale. A
   // server that cannot build one shares its display as it is.
   opts.control.request.desktop = reuse ? [remote viewDesktop] : [remote initialDesktop];
@@ -1583,7 +1536,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   };
 
   [_attempts addObject:attempt];
-  [self updateBusy];
+  [self attemptsChanged];
   // Blocks copy what they capture, so the move-only pieces travel in
   // shared holders. The background block holds the attempt (and through it
   // the window) only weakly: _attempts keeps it, so its last release, and
@@ -1599,6 +1552,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       ConnectAttempt* a = weakAttempt;
       if (me && a) {
         [me connectFinished:a session:std::move(*holder) result:*result changed:*changed];
+        [me attemptsChanged];  // the window that came of it counts by now
       } else {
         holder->reset();  // on the main thread, like every other session's end
       }
@@ -1612,16 +1566,14 @@ static NSTextField* Label(NSString* text, NSRect frame) {
                  result:(const rdm::ConnectResult&)result
                 changed:(bool)changed {
   [_attempts removeObject:attempt];
-  [self updateBusy];
+  [self attemptsChanged];
   RemoteWindowController* remote = attempt.remote;
   const BOOL reused = attempt.reused;
-  // Given up (Cancel on the form): nothing is shown or saved; a session that
-  // did start ends here.
+  // Given up (Cancel, or its window closed): nothing is shown or saved; a
+  // session that did start ends here.
   if (attempt.cancelled) return;
-  const BOOL windowGone = reused && (remote.closed || ![_remotes containsObject:remote]);
   if (!session) {
     if (reused) {
-      if (windowGone) return;  // the user closed it while it was trying: nothing to report
       // Reconnecting: keep trying while the window is open (minimized or
       // behind others counts) and its time (kReconnectFor) has not passed.
       const std::string& e = result.error;
@@ -1661,12 +1613,11 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     }
     return;
   }
-  if (windowGone) return;  // closed meanwhile; the session closes here
   // Connected: nothing may connect into this window again by itself (a
   // retry that was waiting would take this very session over).
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reconnect:) object:remote];
   if (!reused) [_remotes addObject:remote];
-  if (!attempt->password.empty()) SaveLogin(attempt->key, attempt->user, attempt->password);
+  if (attempt.loginIsNew) SaveLogin(attempt->key, attempt->user, attempt->password);
   remote.target = attempt.target;
   remote.serverName = NS(result.server.server_name);
   RememberMachine(remote.target, NS(attempt->user), remote.serverName);
@@ -1693,6 +1644,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       AppDelegate* me = weakSelf;
       if (!me) return;
       if (weakClosing) [me->_remotes removeObject:weakClosing];
+      [me attemptsChanged];  // one that was connecting again into it went with it
       if (me->_remotes.count == 0) [me showMachines];  // the last one closed: back to the list
     });
   };
@@ -1710,7 +1662,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 // server builds the displays at the start of a session, so connect again
 // with the new layout (the remembered login; without one, stay as it is).
 - (void)switchDisplays:(RemoteWindowController*)remote {
-  if (!remote.isLive || [self attemptForRemote:remote] || !HasSavedLogin(remote.target)) return;
+  if (!remote.isLive || AttemptInto(_attempts, remote) || !HasSavedLogin(remote.target)) return;
   [remote endSession];
   [remote showStatus:@"正在切换显示器"
               detail:@"全屏时每块屏幕对应那台 Mac 上的一块显示器，正在按现在的屏幕重新连接。"
@@ -1778,8 +1730,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   [self alert:[NSString stringWithFormat:@"与 %@ 的连接已断开", who] text:text target:offer ? where : nil];
 }
 
+// Closing the list ends the application if nothing else is there; but not
+// while a connection is being made, whose window is about to come.
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app {
-  return _remotes.count == 0;
+  return _remotes.count == 0 && [self connectionCounts].connecting == 0;
 }
 
 - (void)applicationWillTerminate:(NSNotification*)note {

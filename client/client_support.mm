@@ -296,16 +296,6 @@ IOSurfaceRef MakeSurface(int32_t w, int32_t h) {
   return s;
 }
 
-// Remembers `r` as owed by a surface; many small areas become one.
-void Owe(std::vector<rda_rect>& owed, const rda_rect& r, int32_t w, int32_t h) {
-  if (owed.size() == 1 && owed[0].x == 0 && owed[0].y == 0 && owed[0].w == w && owed[0].h == h) return;
-  if (owed.size() >= 64 || (r.x <= 0 && r.y <= 0 && r.w >= w && r.h >= h)) {
-    owed.assign(1, rda_rect{0, 0, w, h});
-    return;
-  }
-  owed.push_back(r);
-}
-
 NSString* DescribeError(const rdm::ConnectResult& r) {
   const std::string& e = r.error;
   NSString* text;

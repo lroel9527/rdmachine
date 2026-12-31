@@ -10,15 +10,18 @@
 // over UDP.
 //
 // The picture and input handling come from rdaccel's examples/remote_mac:
-// pictures go into two IOSurfaces that Core Animation shows directly, each
-// frame copying only what changed; keys are sent as physical keys (USB HID
+// pictures go into IOSurfaces that Core Animation shows directly, each frame
+// copying only what changed; keys are sent as physical keys (USB HID
 // codes), so the remote Mac's layout and input method decide what is typed.
 // Over the picture the pointer is this Mac's own, in the remote cursor's
 // shape; outside the window the remote cursor is drawn where it is.
 //
 // The files: app_delegate (the list, the form, the menus, connecting),
-// remote_window (the remote screen) and client_support (settings, saved
-// computers and logins, helpers).
+// connections (those being made, and what is said of them), remote_window (the
+// remote screen), picture_presenter (its pictures, from the decode thread to
+// the layer), picture_upscaler (enlarging them), keyboard_grab (the system's
+// shortcuts) and client_support (settings, saved computers and logins,
+// helpers).
 #include "app_delegate.h"
 #include "client_support.h"
 

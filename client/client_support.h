@@ -127,7 +127,6 @@ NSEventModifierFlags FlagOfModifierKey(unsigned short keyCode);
 uint32_t ButtonOf(NSEvent* e);
 rda_input_event Event(rda_input_kind kind);
 IOSurfaceRef MakeSurface(int32_t w, int32_t h);
-void Owe(std::vector<rda_rect>& owed, const rda_rect& r, int32_t w, int32_t h);
 NSString* DescribeError(const rdm::ConnectResult& r);
 bool ParseTarget(NSString* target, std::string* host, uint16_t* port);
 NSMutableDictionary* LoginQuery(const std::string& key);
