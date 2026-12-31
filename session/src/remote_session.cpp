@@ -423,7 +423,6 @@ void RemoteSession::KeepAlive() {
   // off, network gone) is noticed in seconds: the user sees "interrupted"
   // after kStallAfter and the session ends after kSilenceLimit.
   constexpr auto kPingEvery = std::chrono::seconds(2);
-  constexpr auto kStallAfter = std::chrono::seconds(4);
   constexpr auto kSilenceLimit = std::chrono::seconds(12);
   // But not while it moves: the server starts the session over there then,
   // and says nothing until that is done, as when connecting.
@@ -569,10 +568,11 @@ rda_status RemoteSession::SendExtraInput(size_t i, const rda_input_event& ev) {
              : RDA_ERR_CLOSED;
 }
 
-void RemoteSession::Close() {
+void RemoteSession::Close(bool coming_back) {
   stop_ = true;
   if (control_) control_->StopReceiving();  // where thread_ is but for moments
   if (thread_.joinable()) thread_.join();
+  if (coming_back && lost_.empty()) lost_ = "connection_lost";  // (a server of any version from 7.4 on knows that one)
   TakeDown();
   if (control_) {
     control_->Close(lost_.empty() ? "user_closed" : lost_);  // (thread_, which sets it, has ended)

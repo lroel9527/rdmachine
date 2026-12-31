@@ -1,5 +1,6 @@
 #include "app_delegate.h"
 
+#include "app_update.h"
 #include "client_support.h"
 #include "connections.h"
 #include "keyboard_grab.h"
@@ -160,6 +161,10 @@ using namespace rdmclient;
   BOOL _statusMenuOpen;
   NSString* _statusSymbol;  // the icon now shown (nil: the ring)
   int _ringStep;            // -1: no ring; 0..40, or 41 when the size is unknown
+  // Another build of this app was installed while it runs (app_update.h).
+  std::unique_ptr<InstalledApp> _installed;
+  std::optional<AppBuild> _otherBuild;  // the one on disk; none: it is the one that runs
+  BOOL _asked;                          // whether to open again, for _otherBuild
 }
 
 static NSTextField* Label(NSString* text, NSRect frame) {
@@ -247,6 +252,9 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   _remotes = [NSMutableArray array];
   _attempts = [NSMutableArray array];
   _knownHosts = std::make_unique<rdm::KnownHosts>(rdm::DefaultConfigDir() + "/known_hosts");
+  _installed = std::make_unique<InstalledApp>(NSBundle.mainBundle.bundlePath, RunningBuild());
+  // Opened again as another build (reopenApp:): what it is to connect to.
+  const std::optional<Reopen> again = TakeReopen();
   [self buildMenu];
   [self buildStatusItem];
   _keyboardGrab = [[KeyboardGrab alloc] initWithTarget:^RemoteWindowController* {
@@ -317,7 +325,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       return;
     }
   }
-  [NSApp activateIgnoringOtherApps:YES];
+  if (!again || again->front) [NSApp activateIgnoringOtherApps:YES];
 
   // rdmachine-client HOST[:PORT]: the address filled in. A password is
   // never taken from the command line.
@@ -334,6 +342,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   }
   if (host) _host.stringValue = host;
   [self showMachines];
+  if (again) {
+    for (NSString* target in again->targets) [self connectWithSavedLoginTo:target remote:nil];
+    return;
+  }
   if (!host && !(NSEvent.modifierFlags & NSEventModifierFlagOption) && ![self anotherCopyRunning]) {
     // Straight back to the last computer with its remembered login; its row
     // says so until its window is there. Hold Option while opening the app to
@@ -1104,8 +1116,81 @@ static NSTextField* Label(NSString* text, NSRect frame) {
                                            object:nil];
   [self updateStatusItem];
   // Common modes: it keeps up while the menu is open.
-  _statusTimer = [NSTimer timerWithTimeInterval:2.0 target:self selector:@selector(updateStatusItem) userInfo:nil repeats:YES];
+  _statusTimer = [NSTimer timerWithTimeInterval:2.0 target:self selector:@selector(statusTick) userInfo:nil repeats:YES];
   [NSRunLoop.mainRunLoop addTimer:_statusTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)statusTick {
+  [self checkInstalledApp];
+  [self updateStatusItem];
+}
+
+// ---- installed again while it runs ----------------------------------------
+// The installer replaces the app on disk; this process goes on as the build it
+// was started from until somebody opens it again, and it even connects again
+// by itself when the server restarts.
+
+- (void)checkInstalledApp {
+  const auto other = _installed->Other(static_cast<int64_t>(rda_now_us() / 1000));
+  if (other != _otherBuild) {
+    _otherBuild = other;
+    _asked = NO;
+  }
+  if (!_otherBuild) return;
+  const BOOL idle = _remotes.count == 0 && _attempts.count == 0 && !_connectWindow.visible &&
+                    !_machinesWindow.attachedSheet && !NSApp.modalWindow;
+  if (idle) {
+    [self reopenApp:nil];  // nothing goes on here that it could interrupt
+  } else if (!_asked) {
+    [self askToReopen];
+  }
+}
+
+- (void)askToReopen {
+  RemoteWindowController* remote = [self frontRemote];
+  NSWindow* w = remote.isLive ? remote.window : _connectWindow.visible ? _connectWindow : nil;
+  if (!w || w.attachedSheet || NSApp.modalWindow) return;  // (connecting, or something else is asked: later)
+  _asked = YES;
+  NSString* version = NS(_otherBuild->version);
+  NSAlert* a = [[NSAlert alloc] init];
+  a.messageText = rdm::OlderVersion(_otherBuild->version, rdm::VersionString())
+                      ? [NSString stringWithFormat:@"装好的 RDMachine 换回了 %@", version]
+                      : [NSString stringWithFormat:@"新的 RDMachine %@ 已经装好", version];
+  a.informativeText = remote.isLive ? @"重新打开以后才会用上它。只要几秒，会自动连回来，那边的窗口都留在原处。"
+                                    : @"重新打开以后才会用上它。";
+  [a addButtonWithTitle:@"重新打开"];
+  [a addButtonWithTitle:@"稍后"];
+  __weak AppDelegate* weakSelf = self;
+  [a beginSheetModalForWindow:w
+            completionHandler:^(NSModalResponse r) {
+              // On the next turn: the application does not quit while a sheet is up.
+              if (r == NSAlertFirstButtonReturn) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  [weakSelf reopenApp:nil];
+                });
+              }
+            }];
+}
+
+// Quits, and the build on disk opens in its place and connects to the
+// computers this one was connected to.
+- (void)reopenApp:(id)sender {
+  if (!OpenWhenGone(getpid(), NSBundle.mainBundle.bundlePath, NSApp.active)) {
+    NSLog(@"another build is installed, but nothing could be arranged to open it");
+    _asked = YES;  // the menu's item tries again
+    return;
+  }
+  NSMutableArray<NSString*>* targets = [NSMutableArray array];
+  for (RemoteWindowController* r in _remotes) {
+    if (r.target && (r.isLive || r.reconnectingSince)) [targets addObject:r.target];
+    r.comingBack = YES;
+  }
+  SaveReopen({targets, static_cast<bool>(NSApp.active)});
+  [NSApp terminate:nil];
+  // Still here: macOS does not quit an application that is asking something.
+  // The menu's item tries again.
+  (void)TakeReopen();
+  for (RemoteWindowController* r in _remotes) r.comingBack = NO;
 }
 
 - (void)fileReceiveChanged:(NSNotification*)note {
@@ -1155,6 +1240,10 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   const rdm::FileReceiveProgress p = rdm::CurrentFileReceive();
   if (p.active) {
     add(@(rdm::DescribeFileReceive(p).c_str()), nullptr);
+    [_statusMenu addItem:NSMenuItem.separatorItem];
+  }
+  if (_otherBuild) {
+    add([NSString stringWithFormat:@"重新打开，换成 %@", NS(_otherBuild->version)], @selector(reopenApp:));
     [_statusMenu addItem:NSMenuItem.separatorItem];
   }
   const ConnectionCounts counts = [self connectionCounts];
@@ -1511,6 +1600,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   };
   opts.on_stalled = [weakRemote](bool stalled) {
     dispatch_async(dispatch_get_main_queue(), ^{
+      [weakRemote serverSilent:stalled];
       if (stalled) {
         [weakRemote showStatus:@"连接中断"
                         detail:@"几秒钟没收到那台 Mac 的消息：网络可能断了，或者那台 Mac 睡眠、关机了。"
@@ -1656,6 +1746,26 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     [_machinesWindow orderOut:nil];
   }
   ReleaseSecureInput();
+  const rdm::ServerHello server = result.server;
+  // (not while the window is on its way into full screen)
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    [weakSelf tellToUpdate:server on:weakClosing];
+  });
+}
+
+// This client is older than the server wants it (kClientChangedIn over there):
+// said once for every version it wants. Not if that is on disk already: then
+// it is a matter of opening the app again.
+- (void)tellToUpdate:(const rdm::ServerHello&)server on:(RemoteWindowController*)remote {
+  if (!remote.isLive || remote.window.attachedSheet || _otherBuild) return;
+  if (!TellToUpdate(rdm::VersionString(), server.client_since)) return;
+  NSAlert* a = [[NSAlert alloc] init];
+  a.messageText = @"这台 Mac 上的 RDMachine 该更新了";
+  a.informativeText = [NSString stringWithFormat:@"对面是 %@，这里还是 %s，有些改动要两边都更新才有。"
+                                                 @"在这台 Mac 上装一次新版的安装包就好，装好后这里会问你要不要重新打开。",
+                                                 NS(server.server_version), rdm::VersionString()];
+  [a addButtonWithTitle:@"知道了"];
+  [a beginSheetModalForWindow:remote.window completionHandler:nil];
 }
 
 // Full screen entered or left (or View > Use All Displays changed): the
@@ -1682,6 +1792,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   const BOOL lost = [reason isEqualToString:@"connection_lost"] || [reason isEqualToString:@"media_lost"] ||
                     [reason isEqualToString:@"server_shutdown"] || [reason isEqualToString:@"server_closed"] ||
                     [reason isEqualToString:@"idle_timeout"];
+  if (lost) [remote lostBecause:reason];
   std::string saved_user, saved_password;
   const std::string key = MachineKey(remote.target);
   if (lost && !key.empty() && LoadLogin(key, &saved_user, &saved_password)) {

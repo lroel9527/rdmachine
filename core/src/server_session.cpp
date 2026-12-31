@@ -132,6 +132,8 @@ ServerSession::Output ServerSession::OnHello(const ClientHello& m) {
   ServerHello hello;
   hello.server_name = delegate_.ServerName();
   hello.server_version = VersionString();
+  hello.client_since = kClientChangedIn;
+  origin_.client_version = m.client_version;
   Output out;
   out.send.push_back(hello);
   if (m.protocol != kProtocolVersion) {

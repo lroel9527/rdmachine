@@ -44,6 +44,7 @@ struct SessionOrigin {
   std::string username;
   // The account whose desktop this login is for: the username.
   std::string account;
+  std::string client_version;  // as the client says it (its hello): for the log
 };
 
 // What becomes of a running session (ServerDelegate::CheckSession).

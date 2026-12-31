@@ -1,10 +1,13 @@
 #include "remote_window.h"
 
+#include "app_update.h"
 #include "ime_typist.h"
 #include "keyboard_grab.h"
 #include "picture_presenter.h"
+#include "report_book.h"
 
 #include <map>
+#include <utility>
 
 using namespace rdmclient;
 
@@ -18,6 +21,8 @@ using namespace rdmclient;
 @end
 
 namespace {
+
+int64_t NowMs() { return static_cast<int64_t>(rda_now_us() / 1000); }
 
 // This Mac's input source icons by input source id, drawn once in this
 // process: fingerprint and PNG (empty: it has none). Main thread.
@@ -410,6 +415,14 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   std::atomic<uint64_t> _lastFrameUs;  // decode thread writes
   uint64_t _inputPendingUs;            // 0 = none waiting; main thread
   double _responseMs;                  // last measurement; < 0 = none yet; main thread
+  // What the server's log hears of this session (report_book.h). The extra
+  // displays' pictures count with the main window's. Main thread, but for _came.
+  ReportBook _book;
+  std::shared_ptr<std::atomic<uint64_t>> _came;  // pictures from the network; decode threads count
+  uint64_t _cameBefore;                          // ... in this window's earlier sessions
+  uint64_t _shownCame;                           // when the one on screen came
+  std::string _lostWhy;                          // this window's last session was lost; empty: it was not
+  uint64_t _lostAtUs;
 
   std::unique_ptr<rdm::RemoteSession> _session;  // main thread
   rda_viewer* _viewer;                           // _session's, while attached
@@ -457,6 +470,7 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   _ime = std::make_unique<ImeTypist>(*_imeOutlets, *_imeOutlets,
                                      [] { return static_cast<int64_t>(rda_now_us() / 1000); });
   _upscaleWanted = -1;
+  _came = std::make_shared<std::atomic<uint64_t>>(0);
   __weak RemoteWindowController* weakSelf = self;
   _picture = [[PicturePresenter alloc] initWithShow:^(IOSurfaceRef picture, uint64_t came) {
     [weakSelf show:picture came:came];
@@ -512,6 +526,7 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   if (!(self = [self initWithTitle:@""])) return nil;
   _extraIndex = static_cast<NSInteger>(index);
   _parent = parent;
+  _came = parent->_came;
   // The whole screen, its menu bar included, above everything of this Mac;
   // out of the way while another application is in front.
   ExtraDisplayWindow* w = [[ExtraDisplayWindow alloc] initWithContentRect:screen.frame
@@ -932,6 +947,10 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   _ime->Attach([self imeFacts]);
   _ime->Reset();  // a new session: the server says again whether it offers it
   _session->DeliverMessages();  // (as it may have done by now: those waited)
+  ReportBook::Counts from = [self counts];
+  from.came = _cameBefore;  // the first pictures came while it was connecting
+  _book.Start(NowMs(), from);
+  [self reportWho];
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(sendPictureMode)
                                              name:kTextModeChanged
@@ -1000,6 +1019,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   }
   [self sendInputSource:YES];
   [self sendPictureMode];
+  [self reportWho];    // that is another log now
   [self closeExtras];  // the old desktop's displays are gone; the new one's:
   [self startExtras];
 }
@@ -1029,12 +1049,14 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   _extraLive = NO;
   _extraIndex < 0 ? _ime->Detach() : [self imeRoot]->_ime->Close([self number]);
   if (_session) {
-    _session->Close();  // closes the extra displays' pictures too
+    [self reportSeen:YES];
+    _session->Close(self.comingBack);  // closes the extra displays' pictures too
     _trafficBase += _session->BytesReceived();
     // Connects of extra displays still under way end at once (Close stops
     // them); wait for them before the session goes.
     dispatch_group_wait(_extraConnects, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     _session.reset();
+    _cameBefore = *_came;
   }
   if (_extraIndex < 0) [self closeExtras];
   if (_cursorImage) CGImageRelease(_cursorImage);
@@ -1416,6 +1438,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
     if (!me) return;
     me->_stats = copy;
     [me renderStats];
+    [me reportSeen:NO];
   });
 }
 
@@ -1615,6 +1638,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
 // Decode thread.
 - (void)frame:(const rda_image*)img changed:(const rda_rect*)changed count:(size_t)count {
   _lastFrameUs = rda_now_us();
+  ++*_came;
   [_picture frame:img changed:changed count:count];
 }
 
@@ -1624,13 +1648,81 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [CATransaction setDisableActions:YES];
   _layer.contents = (__bridge id)picture;
   [CATransaction commit];
+  const uint64_t now = rda_now_us();
+  ReportBook& book = [self imeRoot]->_book;
+  if (came != _shownCame) {  // (the same one again when another way to enlarge it is picked)
+    _shownCame = came;
+    book.Shown(static_cast<double>(now - came) / 1000.0);
+    if (_picture.enlargedWith >= 0) book.Enlarged(_picture.enlargeMs);
+  }
   // Input to screen counts until the picture is in the layer: its copy and
   // enlargement included (7.2.0; it used to stop when the picture arrived).
   // One that came before the input is no answer to it.
   if (_inputPendingUs != 0 && came >= _inputPendingUs) {
-    _responseMs = static_cast<double>(rda_now_us() - _inputPendingUs) / 1000.0;
+    _responseMs = static_cast<double>(now - _inputPendingUs) / 1000.0;
     _inputPendingUs = 0;
+    book.Answered(_responseMs);
   }
+}
+
+// ---- what the server's log hears of this session (docs/protocol.md, "客户端的情况")
+
+- (ReportBook::Counts)counts {
+  ReportBook::Counts c{.came = *_came};
+  rda_viewer_stats st{};
+  st.struct_size = sizeof(st);
+  if (_session && _session->ViewerStats(&st) == RDA_OK) {
+    c.decode_errors = st.decode_errors;
+    c.keyframes = st.keyframe_requests;
+  }
+  return c;
+}
+
+- (void)report:(const rdm::ClientReport&)r {
+  if (!_session) return;
+  const std::string p = rdm::EncodeClientReport(r);
+  _session->SendMessage(rdm::kClientReportMessageType, reinterpret_cast<const uint8_t*>(p.data()), p.size());
+}
+
+// Who this is, once for a session.
+- (void)reportWho {
+  const AppBuild app = RunningBuild();
+  const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+  rdm::ClientReport r;
+  rdm::ClientReport::Who& who = r.who.emplace();
+  who.version = rdm::VersionString();
+  who.build = app.build;
+  who.system = std::to_string(os.majorVersion) + "." + std::to_string(os.minorVersion);
+  if (os.patchVersion > 0) who.system += "." + std::to_string(os.patchVersion);
+  who.width = static_cast<int32_t>(_view.bounds.size.width);
+  who.height = static_cast<int32_t>(_view.bounds.size.height);
+  who.scale = _window.backingScaleFactor;
+  who.full_screen = (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (!_lostWhy.empty()) {
+    who.lost = std::exchange(_lostWhy, {});
+    who.away_s = static_cast<double>(rda_now_us() - _lostAtUs) / 1e6;
+  }
+  [self report:r];
+}
+
+// What was seen since the last time. With every report of the server's, about
+// once a second: the book says when it is time.
+- (void)reportSeen:(BOOL)last {
+  if (const auto seen = _book.Take(NowMs(), [self counts], last)) {
+    rdm::ClientReport r;
+    r.seen = *seen;
+    [self report:r];
+  }
+}
+
+- (void)lostBecause:(NSString*)reason {
+  _lostWhy = reason.UTF8String ?: "";
+  _lostAtUs = rda_now_us();
+}
+
+- (void)serverSilent:(BOOL)silent {
+  using std::chrono::milliseconds;
+  _book.Silent(silent, NowMs(), std::chrono::duration_cast<milliseconds>(rdm::RemoteSession::kStallAfter).count());
 }
 
 + (CGImageRef)makeCursorImage:(const rda_cursor_image*)c {

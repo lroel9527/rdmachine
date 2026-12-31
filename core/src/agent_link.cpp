@@ -256,7 +256,8 @@ json ToAgentJson(const SessionOrigin& o) {
   return {{"peer_ip", o.peer_ip},
           {"username", o.username},
           {"account", o.account},
-          {"local_ip", o.local_ip}};
+          {"local_ip", o.local_ip},
+          {"client_version", o.client_version}};
 }
 
 SessionOrigin SessionOriginFromAgentJson(const json& j) {
@@ -266,6 +267,7 @@ SessionOrigin SessionOriginFromAgentJson(const json& j) {
   o.username = j.value("username", "");
   o.account = j.value("account", "");
   o.local_ip = j.value("local_ip", "");
+  o.client_version = j.value("client_version", "");
   return o;
 }
 

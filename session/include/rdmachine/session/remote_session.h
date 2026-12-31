@@ -3,6 +3,7 @@
 // check), the rdaccel viewer, and keeping the control
 // connection alive until either side ends the session.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -77,11 +78,13 @@ class RemoteSession {
     // reason): there is no picture connection until on_moved, or on_ended,
     // follows. Session thread.
     std::function<void(const std::string& reason)> on_moving;
-    // true: nothing heard from the server for a few seconds (the network or
+    // true: nothing heard from the server for kStallAfter (the network or
     // the server may be gone; on_ended follows if it stays silent); false:
     // heard again. Session thread.
     std::function<void(bool stalled)> on_stalled;
   };
+
+  static constexpr std::chrono::seconds kStallAfter{4};
 
   // Connects and waits until the picture's connection is up. On failure
   // returns null with *result describing why (result->error).
@@ -140,8 +143,11 @@ class RemoteSession {
   rda_status SendExtraInput(size_t i, const rda_input_event& ev);
   // SetPicturePaused for extra display i.
   void SetExtraPicturePaused(size_t i, bool paused);
-  // Sends bye and tears everything down. Not from on_ended or a viewer callback.
-  void Close();
+  // Sends bye and tears everything down. Not from on_ended or a viewer
+  // callback. `coming_back`: the user goes on in a moment (the application
+  // starts again as another version): the server keeps the desktop, as it does
+  // for a connection that was lost.
+  void Close(bool coming_back = false);
 
  private:
   // One picture connection and all that belongs to it. A move ends it and

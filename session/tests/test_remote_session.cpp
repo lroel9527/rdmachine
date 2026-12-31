@@ -362,6 +362,18 @@ TEST_F(RemoteSessionTest, ASessionWhosePictureDoesNotComeUpIsLostNotFinished) {
   EXPECT_EQ(server_.LastEnd(), SessionEnd::kCutOff);
 }
 
+TEST_F(RemoteSessionTest, ClosedToComeBackInAMomentTheDesktopStays) {
+  // The client starts again as the version that was just installed: its user
+  // is to find the windows over there where they were.
+  auto s = Start(Options());
+  ASSERT_TRUE(s);
+  s->DeliverMessages();
+  s->Close(/*coming_back=*/true);
+  ASSERT_TRUE(WaitFor([&] { return server_.LastEnd().has_value(); }));
+  EXPECT_EQ(server_.LastEnd(), SessionEnd::kCutOff);
+  EXPECT_EQ(Told(), Lines{});  // it is the application's own doing
+}
+
 TEST_F(RemoteSessionTest, ClosingItIsNotALostConnectionAndDoesNotWait) {
   // Close() wakes the thread that listens to the server. What that thread
   // hears then is its own doing, not the end of the connection.

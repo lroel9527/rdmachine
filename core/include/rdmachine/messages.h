@@ -30,6 +30,7 @@ struct ServerHello {
   std::string server_name;
   std::string server_version;
   int revision = kProtocolRevision;  // absent on the wire: 0
+  std::string client_since;  // kClientChangedIn (protocol.h); empty from a server before 7.6.2
 };
 
 // Client -> server: the password of an account on the server's computer

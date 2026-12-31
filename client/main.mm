@@ -20,8 +20,9 @@
 // connections (those being made, and what is said of them), remote_window (the
 // remote screen), picture_presenter (its pictures, from the decode thread to
 // the layer), picture_upscaler (enlarging them), keyboard_grab (the system's
-// shortcuts) and client_support (settings, saved computers and logins,
-// helpers).
+// shortcuts), app_update (this app installed again while it runs), report_book
+// (what the server's log hears of a session) and client_support (settings,
+// saved computers and logins, helpers).
 #include "app_delegate.h"
 #include "client_support.h"
 

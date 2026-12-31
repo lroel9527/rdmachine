@@ -80,6 +80,13 @@
 - (void)pauseExtra:(NSUInteger)index paused:(BOOL)paused;
 - (void)toggleFullScreenFromExtra;
 - (void)endSession;
+// The app opens again in a moment (reopenApp:, app_delegate.mm): the session
+// ends as one that was cut off, so that the server keeps the desktop.
+@property(nonatomic) BOOL comingBack;
+// For the report to the server (report_book.h), as the app hears it: this
+// window's session was lost; the server is not heard any more, or again.
+- (void)lostBecause:(NSString*)reason;
+- (void)serverSilent:(BOOL)silent;
 - (void)send:(const rda_input_event&)ev;
 // The same, for a kind the server may be too old to take: NO then (nothing
 // went).

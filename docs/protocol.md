@@ -90,6 +90,7 @@ rdmachine 的客户端和服务端之间有两条连接：
 | `revision` | 整数，可选 | 服务端的修订；两边按较小的那个用 |
 | `server_name` | 字符串 | 服务端机器名 |
 | `server_version` | 字符串 | rdmachine 版本 |
+| `client_since` | 字符串，可选 | 最近一个改了客户端的版本（7.6.2 起，`protocol.h` 的 `kClientChangedIn`）。客户端比它旧，就提醒用户更新；只改了服务端的版本不动它，不然客户端会叫人去装一样的东西 |
 | `auth_methods` | 字符串数组 | 固定是 `["password"]`。6.0.0 起只有密码一种登录方式（配对码删掉了）；这一项留着是因为 6.0 以前的客户端要读它，新客户端不读 |
 
 ### auth（客户端 → 服务端）
@@ -399,6 +400,41 @@ data 和 list 走批量通道，节奏见上。几个 fetch 按到的先后一�
 速率由 `LiveStatsSampler` 从 rdaccel 的累计计数算出；`bitrate_kbps` 是网络上实际发出的，重发和丢包保护的包都算（7.6，以前只算有效数据）；`rtt_ms`、`bandwidth_kbps` 为 0、丢包为负数表示还没有测量。丢包是真正丢失的包：rdaccel 判定丢失并重传、之后又没有收到原包确认的（`packets_lost - packets_spurious`，rdaccel 1.3），只是晚到的不算。浮窗显示哪些项、背景透明度由客户端菜单 View → Statistics 决定，服务端总是发全部字段。`transport` 固定是 `udp`（6.0 以前的客户端要显示它）。浮窗的“流量累计”不在报告里：客户端自己数收到的字节（`RemoteSession::BytesReceived`，rdaccel 的载荷，不含包头和重传）。
 
 修订 3 加了声音的两项（旧客户端忽略）：`audio` 是声音的状态：`off`（这次会话没有声音）、`starting`、`on`（正在传）、`silent`（在传，但被控 Mac 现在没声音，一个包都不发）、`paused`（客户端暂停了）、`no_permission`（服务端没有“系统声音录制”权限）、`failed`（采集失败，rdaccel 每 2 秒再试）；`audio_kbps` 是最近一秒声音的码率，和 `bitrate_kbps` 同一个口径（也算在 `bitrate_kbps` 里）。Mac 客户端浮窗的“声音”一项（默认不显示）：`Audio: 96 kbps · buffer 32 ms · lost 0.1%`、`Audio: silent`、`Audio: paused`、`Audio: off (server setting)`、`Audio: off (server needs the System Audio Recording permission)`、`Audio: off (login window)`、`Audio: off (over TCP there is no sound)`、`Audio: off (reconnect to hear sound)`（这次连接开始时菜单里关着声音，后来打开了）、`Audio: off (older server)`（只在协商出的修订低于 3 时）；码率来自服务端，缓冲和丢失来自本机的 `rda_viewer_stats`。
+
+## 客户端的情况
+
+7.6.2。有些毛病只在客户端看得见：画面到了却没有显示，几秒钟听不到服务端，解码失败。客户端自己的日志留在那台 Mac 上，从被控端看不到，所以它把看到的用数字报给服务端，服务端写进自己的日志。
+
+- **消息**：rdaccel 应用消息，类型 `0x10018`（`RDA_MSG_USER_FIRST + 0x18`，`kClientReportMessageType`），客户端到服务端，JSON。没有应答；旧服务端忽略，旧客户端不发。
+- **只有数字、版本号和几个固定的词**：不写按键、文字、剪贴板，也不写窗口、应用、文件的名字。以后加字段照这一条。服务端把收到的词限制在 32 个字母、数字、点、横线以内，换不了行。
+- **`who`**：会话开始时一次，会话迁移以后再说一次（换了一份日志）。
+
+```json
+{"who":{"version":"7.6.2","build":218,"system":"27.3","width":1408,"height":880,"scale":2,"full_screen":true,
+ "lost":"connection_lost","away_s":14.2}}
+```
+
+`width`、`height` 是窗口里画面那部分的点数。`lost`、`away_s` 只在这个窗口上一次会话是断掉的时候有：客户端看到的原因，隔了多久才连回来。
+
+- **`seen`**：大约每分钟一次，说的是上次以来；什么都没有发生就不发。听不到服务端、解码失败以后，最早 10 秒就发。会话结束前再发一次。
+
+```json
+{"seen":{"seconds":60,"came":512,"shown":498,"late":4.2,"latest":31,"enlarging":1.2,"answers":37,"answer":230.5,"slowest":410,
+ "silences":2,"silent_s":6.5,"decode_errors":1,"keyframes":3}}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `came` / `shown` | 从网络来的画面 / 上了屏的。来得太密时，中间的被下一张盖过去，不算问题 |
+| `late` / `latest` | 一张画面从到达到上屏的毫秒数：平均、最多（包括复制和放大） |
+| `enlarging` | 其中放大用的毫秒数，最多（见[1 倍画面放大](upscaler.md)） |
+| `answers`、`answer` / `slowest` | 静止画面上的操作得到画面回应的次数，和平均、最慢的毫秒数：浮窗的“操作到画面” |
+| `silences`、`silent_s` | 几秒钟听不到服务端的次数，最长多少秒 |
+| `decode_errors` / `keyframes` | 解不开的画面 / 要过的关键帧 |
+
+- **服务端日志**：`client: RDMachine 7.6.2 (218), macOS 27.3, window 1408x880 at 2x, full screen; back 14 s after connection_lost`，`client: 60 s: 512 pictures came, 498 shown 4 ms after coming (at most 31), …`。`session started` 那一行另有 `client 7.6.0` 这样的版本号，取自 `hello`，所以更早的客户端也看得出来。
+
+实现：`core/include/rdmachine/client_report.h`（消息和日志的写法）；客户端 `client/report_book.h`（什么时候该报、报什么）和 `client/remote_window.mm`；服务端在 `MediaHost::OnMessage`。测试：`core/tests/test_client_report.cpp`、`client/tests/test_report_book.cpp`、`client/tests/test_window_input.mm`（`WindowReport`），`session/tests/test_media_e2e.cpp`（`MediaE2ELog`）。
 
 ## 实现
 

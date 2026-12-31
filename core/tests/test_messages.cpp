@@ -32,6 +32,7 @@ TEST(Messages, HelloRevisionIsOptional) {
       R"({"type":"server_hello","protocol":0,"server_name":"m","server_version":"3.4.2","auth_methods":["password"]})");
   ASSERT_TRUE(s.message) << s.error;
   EXPECT_EQ(std::get<rdm::ServerHello>(*s.message).revision, 0);
+  EXPECT_EQ(std::get<rdm::ServerHello>(*s.message).client_since, "");  // before 7.6.2
   EXPECT_EQ(rdm::NegotiatedRevision(0, rdm::kProtocolRevision), 0);
 }
 
@@ -226,4 +227,29 @@ TEST(Messages, SessionRequestAndReadyCarrySound) {
   back = std::get<rdm::SessionReady>(*rdm::ParseMessage(text).message);
   EXPECT_TRUE(back.audio);
   EXPECT_FALSE(rdm::ParseMessage(R"({"type":"session_ready","transport":"udp","port":1,"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","auth_token":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","displays":[],"audio":1})").message);
+}
+
+TEST(Versions, OneIsOlderThanAnother) {
+  EXPECT_TRUE(rdm::OlderVersion("7.6.1", "7.6.2"));
+  EXPECT_TRUE(rdm::OlderVersion("7.6.2", "7.10.0"));  // as numbers, not as text
+  EXPECT_TRUE(rdm::OlderVersion("6.9.9", "7.0.0"));
+  EXPECT_FALSE(rdm::OlderVersion("7.6.2", "7.6.2"));
+  EXPECT_FALSE(rdm::OlderVersion("7.6.2", "7.6.1"));
+  // Nobody is told to update because of something that is no version.
+  for (const char* odd : {"", "7.6", "7.6.2.1", "7.6.2-dev", "x", " 7.6.2 ", "7.6.99999999999"}) {
+    EXPECT_FALSE(rdm::OlderVersion(odd, "7.6.2")) << odd;
+    EXPECT_FALSE(rdm::OlderVersion("7.6.1", odd)) << odd;
+  }
+}
+
+TEST(Versions, TheServerSaysSinceWhenTheClientIsAsItIs) {
+  // Never a version that is still to come, or every client would be told to
+  // install what there is not.
+  EXPECT_FALSE(rdm::OlderVersion(rdm::VersionString(), rdm::kClientChangedIn));
+  EXPECT_TRUE(rdm::OlderVersion("0.0.1", rdm::kClientChangedIn)) << "not a version";
+  rdm::ServerHello h;
+  h.client_since = rdm::kClientChangedIn;
+  const auto back = rdm::ParseMessage(rdm::SerializeMessage(h));
+  ASSERT_TRUE(back.message) << back.error;
+  EXPECT_EQ(std::get<rdm::ServerHello>(*back.message).client_since, rdm::kClientChangedIn);
 }

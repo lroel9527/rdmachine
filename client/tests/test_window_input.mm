@@ -1,5 +1,6 @@
 // What the remote window does with the trackpad and with clicks, and when it
-// says that nobody can see its picture. The window is never put on screen, no event is posted, and
+// says that nobody can see its picture, and what it reports to the server's
+// log. The window is never put on screen, no event is posted, and
 // nothing connects anywhere: the controller only records.
 #import <AppKit/AppKit.h>
 #include <gtest/gtest.h>
@@ -8,11 +9,15 @@
 #include <iterator>
 #include <vector>
 
+#include "rdmachine/client_report.h"
 #include "remote_window.h"
 
 @interface RemoteWindowController (UnderTest)
 - (void)checkPictureSeen;
 - (void)setPicturePaused:(BOOL)paused;
+- (void)report:(const rdm::ClientReport&)r;
+- (void)reportWho;
+- (void)reportSeen:(BOOL)last;
 @end
 
 // Shown or hidden as the test says.
@@ -29,6 +34,7 @@
  @public
   std::vector<rda_input_event> sent;
   std::vector<bool> paused;
+  std::vector<rdm::ClientReport> reports;
 }
 @property(nonatomic) BOOL outside;  // the pointer is beside the picture
 @property(nonatomic) BOOL old;      // the server is one before 7.5
@@ -50,6 +56,9 @@
 }
 - (void)setPicturePaused:(BOOL)p {
   paused.push_back(p);
+}
+- (void)report:(const rdm::ClientReport&)r {
+  reports.push_back(r);
 }
 @end
 
@@ -331,5 +340,55 @@ TEST(WindowSeen, HiddenCountsAfterAWhileAndSeenAtOnce) {
     [workspace postNotificationName:NSWorkspaceScreensDidWakeNotification object:nil];
     EXPECT_EQ(r.c->paused, std::vector<bool>({true, false}));
     [r.c endSession];
+  }
+}
+
+TEST(WindowReport, SaysWhoItIsAndWhatCameAndWasShown) {
+  @autoreleasepool {
+    RecordingController* c = [[RecordingController alloc] initWithTitle:@"test"];
+    [c reportWho];
+    ASSERT_EQ(c->reports.size(), 1u);
+    ASSERT_TRUE(c->reports[0].who);
+    const rdm::ClientReport::Who who = *c->reports[0].who;
+    EXPECT_EQ(who.version, rdm::VersionString());
+    EXPECT_FALSE(who.system.empty());
+    EXPECT_EQ(who.width, static_cast<int32_t>(c.window.contentView.bounds.size.width));
+    EXPECT_EQ(who.scale, c.window.backingScaleFactor);
+    EXPECT_FALSE(who.full_screen);
+    EXPECT_EQ(who.lost, "");
+    // After a lost connection it says so, once.
+    [c lostBecause:@"connection_lost"];
+    [c reportWho];
+    [c reportWho];
+    EXPECT_EQ(c->reports[1].who->lost, "connection_lost");
+    EXPECT_LT(c->reports[1].who->away_s, 5);
+    EXPECT_EQ(c->reports[2].who->lost, "");
+    // Pictures: all that came count, and those that got to the screen.
+    c->reports.clear();
+    std::vector<uint8_t> px(64 * 64 * 4, 0x80);
+    rda_image img{};
+    img.data = px.data();
+    img.width = img.height = 64;
+    img.stride = 64 * 4;
+    for (int i = 0; i < 3; ++i) {
+      px[0] = static_cast<uint8_t>(i);
+      [c frame:&img changed:nullptr count:0];
+      LetPass(0.05);
+    }
+    [c serverSilent:YES];
+    [c serverSilent:NO];
+    [c reportSeen:YES];
+    ASSERT_EQ(c->reports.size(), 1u);
+    ASSERT_TRUE(c->reports[0].seen);
+    const rdm::ClientReport::Seen seen = *c->reports[0].seen;
+    EXPECT_EQ(seen.came, 3u);
+    EXPECT_EQ(seen.shown, 3u);
+    EXPECT_GT(seen.latest, 0);
+    EXPECT_LT(seen.latest, 1000);
+    EXPECT_EQ(seen.silences, 1u);
+    EXPECT_GE(seen.silent_s, 4);  // it is noticed after four seconds
+    [c reportSeen:YES];
+    EXPECT_EQ(c->reports.size(), 1u);  // nothing since
+    [c endSession];
   }
 }

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "rdmachine/audio_control.h"
+#include "rdmachine/client_report.h"
 #include "rdmachine/login_keys.h"
 #include "rdmachine/session/live_stats.h"
 #include "rdmachine/picture_mode.h"
@@ -333,6 +334,12 @@ void MediaHost::OnMessage(void* user, uint32_t type, const uint8_t* payload, siz
         if (c->paused && !since) self->Log("picture paused (the client's window is hidden)");
         if (!c->paused && since) self->Log("picture resumed after " + std::to_string((now - since + 500) / 1000) + " s");
       }
+    }
+  }
+  if (type == kClientReportMessageType) {
+    // What it saw, in numbers: its own log is out of reach from here.
+    if (auto r = DecodeClientReport(std::string(reinterpret_cast<const char*>(payload), n))) {
+      self->Log("client: " + DescribeClientReport(*r));
     }
   }
   if (type == kAudioControlMessageType) {
@@ -1218,6 +1225,7 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
   }
   Log("session started on display " + std::to_string(display_index) + (view_only ? " (view only)" : "") +
       (request.text_mode ? " (text mode)" : "") + (options_.login_window ? " (login window)" : "") +
+      (origin.client_version.empty() ? "" : ", client " + PlainWord(origin.client_version)) +
       (audio_ ? std::string(", sound") + (options_.mute_local_audio ? " (this Mac silent)" : "")
               : request.audio ? ", no sound (" + grant.audio_reason + ")" : "") +
       ", media " +

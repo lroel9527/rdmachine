@@ -21,6 +21,8 @@
 #include "rdmachine/desktop.h"
 #include "rdmachine/audio_control.h"
 #include "rdmachine/picture_mode.h"
+#include "rdmachine/client_report.h"
+#include "rdmachine/protocol.h"
 #include "rdmachine/session/media_host.h"
 #include "rdmachine/session_stats.h"
 #include "rdmachine/session/remote_session.h"
@@ -442,6 +444,50 @@ TEST_F(MediaE2E, NothingIsSentWhileTheClientsWindowIsHidden) {
   s->SetPicturePaused(false);
   EXPECT_TRUE(WaitFor([&] { return frames.count > before; }, 5s));
   EXPECT_LT(std::chrono::steady_clock::now() - t0, 1s);
+}
+
+class MediaE2ELog : public MediaE2E {
+ protected:
+  void Configure(MediaHostOptions& mo) override {
+    mo.log = [this](const std::string& line) {
+      std::lock_guard lock(mu_);
+      lines_.push_back(line);
+    };
+  }
+  void TearDown() override {
+    server_.reset();
+    media_.reset();  // it logs into this fixture
+  }
+  // The first line that begins so; empty: there is none.
+  std::string Line(const std::string& begin) {
+    std::lock_guard lock(mu_);
+    for (const auto& l : lines_) {
+      if (l.starts_with(begin)) return l;
+    }
+    return {};
+  }
+  std::mutex mu_;
+  std::vector<std::string> lines_;
+};
+
+TEST_F(MediaE2ELog, SaysWhoTheClientIsAndWhatItSaw) {
+  Frames frames;
+  ConnectResult r;
+  auto s = RemoteSession::Start(Options(&frames), &r);
+  ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  s->DeliverMessages();
+  // Every client's version, also of one that reports nothing (before 7.6.2).
+  EXPECT_NE(Line("session started").find(std::string(", client ") + VersionString() + ","), std::string::npos)
+      << Line("session started");
+  EXPECT_EQ(r.server.client_since, kClientChangedIn);
+  ClientReport report;
+  report.who = ClientReport::Who{.version = "7.6.2", .build = 218, .system = "27.3", .width = 1408, .height = 880, .scale = 2};
+  auto send = [&](const std::string& p) {
+    return s->SendMessage(kClientReportMessageType, reinterpret_cast<const uint8_t*>(p.data()), p.size());
+  };
+  ASSERT_EQ(send("nonsense"), RDA_OK);  // no line, and no harm
+  ASSERT_EQ(send(EncodeClientReport(report)), RDA_OK);
+  EXPECT_TRUE(WaitFor([&] { return Line("client: ") == "client: " + DescribeClientReport(report); })) << Line("client: ");
 }
 
 TEST_F(MediaE2E, ViewerWithoutTheTokenIsRefused) {

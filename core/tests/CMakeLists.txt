@@ -27,6 +27,7 @@ add_executable(rdm_core_tests
   test_ime_wire.cpp
   test_audio_control.cpp
   test_session_stats.cpp
+  test_client_report.cpp
   test_login_keys.cpp)
 target_link_libraries(rdm_core_tests PRIVATE rdmachine::core GTest::gtest_main libzstd_static)
 target_include_directories(rdm_core_tests PRIVATE ${zstd_SOURCE_DIR}/lib)

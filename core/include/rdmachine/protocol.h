@@ -2,6 +2,7 @@
 // Control protocol constants (docs/protocol.md).
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace rdm {
 
@@ -30,5 +31,12 @@ inline constexpr size_t kSessionKeyBytes = 32;  // rdaccel's key size
 inline constexpr size_t kAuthTokenBytes = 32;   // one-time token for rdaccel's on_auth
 
 const char* VersionString();
+// The last version that changed the client. The server says it in its hello
+// (client_since), and a client that is older tells its user to update it. A
+// version that changes only the server leaves this alone: its clients would
+// be told to install what they have.
+inline constexpr const char* kClientChangedIn = "7.6.2";
+// Whether version `a` ("7.6.1") came before `b`. No if either is not a version.
+bool OlderVersion(const std::string& a, const std::string& b);
 
 }  // namespace rdm

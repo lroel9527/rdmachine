@@ -1,7 +1,10 @@
 #include "rdmachine/messages.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <limits>
+#include <optional>
 
 #include <nlohmann/json.hpp>
 
@@ -10,6 +13,19 @@
 namespace rdm {
 
 const char* VersionString() { return RDM_VERSION_STRING; }
+
+bool OlderVersion(const std::string& a, const std::string& b) {
+  auto read = [](const std::string& s) -> std::optional<std::array<unsigned, 3>> {
+    std::array<unsigned, 3> v{};
+    int end = 0;
+    if (std::sscanf(s.c_str(), "%5u.%5u.%5u%n", &v[0], &v[1], &v[2], &end) != 3 || s.size() != static_cast<size_t>(end)) {
+      return std::nullopt;
+    }
+    return v;
+  };
+  const auto va = read(a), vb = read(b);
+  return va && vb && *va < *vb;
+}
 
 namespace {
 
@@ -87,11 +103,13 @@ json ToJson(const ClientHello& m) {
 json ToJson(const ServerHello& m) {
   // auth_methods: clients before 6.0 need the list (they also knew
   // pairing codes); a password is the only way in.
-  return {{"protocol", m.protocol},
-          {"revision", m.revision},
-          {"server_name", m.server_name},
-          {"server_version", m.server_version},
-          {"auth_methods", json::array({"password"})}};
+  json j = {{"protocol", m.protocol},
+            {"revision", m.revision},
+            {"server_name", m.server_name},
+            {"server_version", m.server_version},
+            {"auth_methods", json::array({"password"})}};
+  if (!m.client_since.empty()) j["client_since"] = m.client_since;
+  return j;
 }
 json ToJson(const Auth& m) {
   return {{"method", "password"}, {"username", m.username}, {"password", m.password}};
@@ -224,7 +242,8 @@ ParseResult ParseServerHello(Reader& r) {
   ServerHello m;
   int64_t protocol = 0;
   if (!r.Int("protocol", &protocol, true, 0, std::numeric_limits<int>::max()) ||
-      !r.Str("server_name", &m.server_name) || !r.Str("server_version", &m.server_version))
+      !r.Str("server_name", &m.server_name) || !r.Str("server_version", &m.server_version) ||
+      !r.Str("client_since", &m.client_since, false))
     return Bad(r.error);
   m.protocol = static_cast<int>(protocol);
   int64_t revision = 0;  // an older server says none

@@ -21,6 +21,7 @@ add_library(rdm_core STATIC
   src/ime_wire.cpp
   src/audio_control.cpp
   src/session_stats.cpp
+  src/client_report.cpp
   src/login_keys.cpp
   src/agent_link.cpp)
 add_library(rdmachine::core ALIAS rdm_core)
