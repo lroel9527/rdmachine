@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The driver of the RDMachine microphone (docs/microphone.md, 4): an Audio
+     Server plug-in for /Library/Audio/Plug-Ins/HAL. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>RDMachineMicrophone</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.rdmachine.microphone</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>RDMachine Microphone</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<!-- The driver's own version, not RDMachine's (microphone/microphone_ids.h). -->
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MIN_MACOS@</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Apache License 2.0</string>
+	<!-- Which function makes the plug-in, and that it is one for the audio
+	     server (kAudioServerPlugInTypeUUID). -->
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>25F58D54-AF00-4A87-BA7B-6A77670CF0CC</key>
+		<string>RDMachineMicrophoneFactory</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>25F58D54-AF00-4A87-BA7B-6A77670CF0CC</string>
+		</array>
+	</dict>
+</dict>
+</plist>

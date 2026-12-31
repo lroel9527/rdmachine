@@ -1,0 +1,116 @@
+#!/bin/sh
+# rdmachine-microphone: puts the driver of the RDMachine microphone in, or
+# takes it out (docs/microphone.md, 1.2 and 11).
+#
+#   sudo rdmachine-microphone install [--silent-only]
+#   sudo rdmachine-microphone uninstall [--silent-only]
+#        rdmachine-microphone status
+#
+# macOS's sound service (coreaudiod) notices a driver only when it starts, so
+# both restart it, and only while no process plays anything: the sound of
+# whatever played would stop, and could come back out of this Mac's speaker.
+# --silent-only also wants the speaker at volume 0 or muted, before and after.
+# Nothing here plays a sound or changes a volume.
+#
+# If the sound service does not come back with the driver in, the driver is
+# taken out again.
+#
+# "RDMachine Microphone.driver" and rdmachine-microphone-probe lie next to
+# this script.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+driver="$here/RDMachine Microphone.driver"
+probe="$here/rdmachine-microphone-probe"
+plugins=/Library/Audio/Plug-Ins/HAL
+installed="$plugins/RDMachine Microphone.driver"
+
+say() { echo "rdmachine-microphone: $*"; }
+die() { echo "rdmachine-microphone: $*" >&2; exit 1; }
+
+version_of() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist" 2>/dev/null || true; }
+
+# The probe asks the sound service, as the user whose session it is.
+look() {
+  user=$(stat -f %Su /dev/console)
+  if [ "$(id -u)" = 0 ] && [ -n "$user" ] && [ "$user" != root ]; then
+    launchctl asuser "$(id -u "$user")" sudo -u "$user" "$probe" "$@"
+  else
+    "$probe" "$@"
+  fi
+}
+
+all_quiet() {  # says why not
+  # shellcheck disable=SC2086
+  if look quiet $silent; then return 0; fi
+  return 1
+}
+
+restart_sound_service() {
+  old=$(pgrep -x coreaudiod || true)
+  killall coreaudiod
+  n=100
+  while [ "$n" -gt 0 ]; do
+    now=$(pgrep -x coreaudiod || true)
+    # Back, another process, and it answers: this Mac has an output again.
+    if [ -n "$now" ] && [ "$now" != "$old" ] && look quiet | grep -q 'output "..*"'; then
+      sleep 1  # drivers come in one after the other
+      [ "$(pgrep -x coreaudiod || true)" = "$now" ] && return 0
+    fi
+    sleep 0.1
+    n=$((n - 1))
+  done
+  return 1
+}
+
+silent=""
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --silent-only) silent=--silent; shift ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+case "$cmd" in
+  install)
+    [ "$(id -u)" = 0 ] || die "install: run with sudo"
+    [ -x "$probe" ] && [ -d "$driver" ] || die "the driver and its probe are not next to this script"
+    codesign --verify --strict "$driver" || die "the driver's signature is not valid"
+    if [ "$(version_of "$installed")" = "$(version_of "$driver")" ] && codesign --verify --strict "$installed" 2>/dev/null; then
+      say "version $(version_of "$driver") is in already"
+      exit 0
+    fi
+    all_quiet || die "not now: nothing changed"
+    mkdir -p "$plugins"
+    # Never written over in place: macOS kills a program whose file changed
+    # under its signature.
+    rm -rf "$installed"
+    ditto --norsrc --noextattr --noqtn "$driver" "$installed"
+    chown -R root:wheel "$installed"
+    chmod -R u=rwX,go=rX "$installed"
+    codesign --verify --strict "$installed" || { rm -rf "$installed"; die "the copy's signature is not valid: taken out again"; }
+    say "version $(version_of "$installed") copied; restarting macOS's sound service"
+    if ! restart_sound_service; then
+      rm -rf "$installed"
+      restart_sound_service || true
+      die "the sound service did not come back with the driver: taken out again"
+    fi
+    all_quiet || say "WARNING: not as quiet as before (above)"
+    look status || say "macOS has not taken the driver; it stays in place, for looking into it"
+    ;;
+  uninstall)
+    [ "$(id -u)" = 0 ] || die "uninstall: run with sudo"
+    [ -d "$installed" ] || { say "not installed"; exit 0; }
+    all_quiet || die "not now: nothing changed"
+    rm -rf "$installed"
+    restart_sound_service || die "the sound service did not come back"
+    all_quiet || say "WARNING: not as quiet as before (above)"
+    say "taken out"
+    ;;
+  status)
+    if [ -d "$installed" ]; then say "version $(version_of "$installed") installed"; else say "not installed"; fi
+    look status || exit 1
+    ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
