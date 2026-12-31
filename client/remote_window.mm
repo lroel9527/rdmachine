@@ -1,41 +1,98 @@
 #include "remote_window.h"
 
+#include "ime_typist.h"
 #include "keyboard_grab.h"
 #include "picture_presenter.h"
 
-#include <deque>
-#include <iterator>
 #include <map>
 
 using namespace rdmclient;
 
+// What ImeOutlets (below) calls.
+@interface RemoteWindowController (InputMethod)
+- (NSTextInputContext*)imeContextOf:(int)window;
+- (void)imeSend:(const rdm::ImeInput&)m;
+- (void)imeSendKey:(const rdm::ImeKeyEvent&)e;
+- (void)imeModeChanged:(BOOL)on;
+- (void)keyGoes:(const rdm::ImeKeyEvent&)e from:(int)window;
+@end
+
 namespace {
 
-// A key handled while typing with this Mac's input method, for a server that
-// judges keys as they arrive (6.6.0, docs/ime.md): kept while it may still
-// come back.
-struct ImeKeyRecord {
-  uint64_t id = 0;
-  NSEvent* event = nil;
-  __weak RemoteWindowController* window = nil;
-  std::set<uint32_t> held;    // that window's keys down over there, before it
-  std::set<uint16_t> taken;   // keys whose key-down the input method took, before it
-  uint64_t releases = 0;      // that window's releaseHeld count, before it
-  // How it went, for whether it may still come back (imeAwaitsJudgement):
-  bool raw_no_field = false;  // as keys, this Mac taking it that no text field takes text there
-  bool im = false;            // its key-down went to the input method
-  uint64_t ack = 0;           // what this Mac had heard of back and typed then
+// This Mac's input source icons by input source id, drawn once in this
+// process: fingerprint and PNG (empty: it has none). Main thread.
+std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeIcons() {
+  static auto* icons = new std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>();
+  return *icons;
+}
+
+// What ImeTypist says to the server and to this Mac's input method, for the
+// main window's controller (which owns both).
+class ImeOutlets final : public ImeTypist::Wire, public ImeTypist::Local {
+ public:
+  explicit ImeOutlets(RemoteWindowController* w) : w_(w) {}
+  void Send(const rdm::ImeInput& m) override { [w_ imeSend:m]; }
+  void SendKey(const rdm::ImeKeyEvent& e) override { [w_ imeSendKey:e]; }
+  bool Handle(const ImeTypist::Key& k) override {
+    return [[w_ imeContextOf:k.window] handleEvent:(__bridge NSEvent*)k.event.get()];
+  }
+  void Drop(int window) override { [[w_ imeContextOf:window] discardMarkedText]; }
+  void Moved(int window) override { [[w_ imeContextOf:window] invalidateCharacterCoordinates]; }
+  void OffersChanged() override {
+    // AppKit asks -inputContext again at the end of the event loop's pass;
+    // this makes sure there is one without an event here.
+    [NSApp setWindowsNeedUpdate:YES];
+    [NSApp updateWindows];
+  }
+  void ModeChanged(bool on) override { [w_ imeModeChanged:on]; }
+  void KeyGoes(int window, const rdm::ImeKeyEvent& e) override { [w_ keyGoes:e from:window]; }
+  double Width(const std::string& text) override {
+    return [NS(text) sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:100]}].width;
+  }
+  std::string Source(std::string* icon) override {
+    const std::string id = CurrentInputSourceId();
+    if (id.empty()) return id;
+    auto it = ImeIcons().find(id);
+    if (it == ImeIcons().end()) {
+      std::vector<uint8_t> png = InputSourceIconPng(id);
+      std::string fp = png.empty() ? std::string() : rdm::ImeIconFingerprint(png);
+      it = ImeIcons().emplace(id, std::make_pair(std::move(fp), std::move(png))).first;
+    }
+    *icon = it->second.first;
+    return id;
+  }
+  bool Icon(const std::string& icon, std::string* source, std::vector<uint8_t>* png) override {
+    for (const auto& [id, i] : ImeIcons()) {
+      if (i.first != icon || i.second.empty()) continue;
+      *source = id;
+      *png = i.second;
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  __unsafe_unretained RemoteWindowController* w_;  // it owns this
 };
 
-// A key typed while one sent earlier may still come back: it goes in after
-// that is settled, in order.
-struct ImeHeldKey {
-  NSEvent* event = nil;
-  __weak RemoteWindowController* window = nil;
-  uint64_t releases = 0;  // that window's releaseHeld count when it was typed
-};
-// Far more than can be under way: a key comes back within a network trip.
-constexpr size_t kImeKeysKept = 256;
+ImeTypist::Key KeyOf(NSEvent* e, int window) {
+  ImeTypist::Key k;
+  using Kind = ImeTypist::Key::Kind;
+  k.kind = e.type == NSEventTypeKeyDown ? Kind::kDown : e.type == NSEventTypeKeyUp ? Kind::kUp : Kind::kModifier;
+  k.key = e.keyCode;
+  k.code = rda_keycode_from_mac(e.keyCode);
+  k.modifiers = Modifiers(e.modifierFlags);
+  k.shortcut = (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+  if (k.kind == Kind::kModifier) {
+    const NSEventModifierFlags flag = FlagOfModifierKey(e.keyCode);
+    if (flag == 0) k.code = 0;
+    k.caps = flag == NSEventModifierFlagCapsLock;
+    k.on = (e.modifierFlags & flag) != 0;
+  }
+  k.window = window;
+  k.event = std::shared_ptr<const void>(CFBridgingRetain(e), [](const void* p) { CFRelease(p); });
+  return k;
+}
 
 }  // namespace
 
@@ -356,9 +413,8 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
 
   std::unique_ptr<rdm::RemoteSession> _session;  // main thread
   rda_viewer* _viewer;                           // _session's, while attached
-  std::set<uint32_t> _heldKeys, _heldButtons;    // main thread
+  std::set<uint32_t> _heldButtons;               // main thread
   BOOL _releasing;       // releaseHeld is sending: goes out even in observe mode
-  uint64_t _releaseGen;  // counts releaseHeld (the input method's kept keys, 6.6.0)
   uint64_t _trafficBase;  // received by this window's earlier sessions (it reconnects in place)
   int32_t _lastX, _lastY;
 
@@ -388,68 +444,18 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   BOOL _extraLive;
   BOOL _picturePaused;  // the server was told that this window cannot be seen
   BOOL _screensOff;     // this Mac's screens sleep (the occlusion state does not always say so)
-  // The client's input method (docs/ime.md), kept in the main window's
-  // controller for all of the session's windows. Main thread.
-  std::optional<rdm::ImeState> _imeState;  // the server's last word; none = it does not offer it
-  BOOL _imeMode;                // the server is on RDMachine Input for us
-  BOOL _imeModeSaid;            // this session's server heard which mode this Mac is in
-  BOOL _imeOffered;             // the remote view offered macOS a text input context, as last told
-  BOOL _imeServerSilent;        // no ime state came: a server older than 6.2.0
-  uint64_t _imeGen;             // counts sessions, for timers that outlive one
-  BOOL _imeLocalIsIM;           // this Mac's input source composes (Pinyin, ...): keys go through it
-  uint64_t _imeSeq;             // the last ime message sent
-  uint64_t _imeComposingSeq;    // the message that started the composition
-  NSString* _imeMarked;         // the composition, nil when none
-  NSEvent* _imeEvent;           // the key the input method is handling now
-  BOOL _imeEventRaw;            // ... and it said the key should go as a key
-  std::set<uint16_t> _imeTaken;  // keys whose key-down the input method took (their key-up goes nowhere)
-  __weak RemoteView* _imeView;  // where the input method works now
-  NSRect _imeLastCaret;         // screen coordinates; empty = none yet
-  NSPoint _imeLastClick;        // screen point of the last click in the picture; valid if _imeClicked
-  BOOL _imeClicked;
-  uint32_t _imeField;           // the server's field number _imeLastCaret belongs to (0 = not said)
-  std::string _imeLastApp;      // ... or, from a server that does not say, the last app named
-  // This Mac's input method may answer "drop the composition" by putting it
-  // in: that commit is not sent (it was sent already, or dropped on purpose),
-  // until the next key goes to the input method.
-  BOOL _imeDropInsert;
-  // Where the caret will be once the text just committed is in, until the
-  // server says (a round trip: the next composition starts before that).
-  // Stream pixels; the committed text's width is guessed from its width in
-  // the system font, scaled by what the last commits really took (6.3.6).
-  std::optional<rdm::ImeRect> _imeAhead;
-  uint64_t _imeAheadSeq;        // the commit it waits for
-  int32_t _imeAheadFromX;       // the caret the server last gave, before those commits
-  double _imeAheadUnits;        // their width at 100 pt
-  double _imePixelsPerUnit;     // learned; 0 = not yet
-  // A server that judges keys as they arrive (6.6.0, docs/ime.md): each key
-  // handled while typing with this Mac's input method goes over numbered,
-  // with what the input method said for it, and is kept a while. The server
-  // may give it back (a text field took input methods there when it came:
-  // handled again here), or say the composition went nowhere (no field took
-  // it there: the keys were typed as keys).
-  uint64_t _imeKeyId;                        // the last key's number
-  uint64_t _imeBackSeen, _imeTypedSeen;      // the server's back and typed, as last heard
-  uint64_t _imeAck;                          // the larger: what the server knows this Mac heard
-  BOOL _imeCollecting;                       // a key is being handled: what the input method says goes with it
-  std::vector<rdm::ImeInput> _imeCollected;
-  BOOL _imeCapture;                          // ... and so do the keys it sends as keys (send:)
-  std::vector<rda_input_event> _imeCaptured;
-  std::deque<ImeKeyRecord> _imeKeys;         // oldest first
-  uint64_t _imeJudgedSeen;                   // the server's judged, as last heard
-  // A key sent before this Mac heard of a text field over there may still
-  // come back: the keys typed meanwhile wait, to go in after it.
-  BOOL _imeHolding;
-  std::vector<ImeHeldKey> _imeHeld;
-  // A server that shows the input source this Mac types with on its menu bar
-  // icon (7.1.0, ImeState badge; the icons: ImeIcons). The server keeps the
-  // images it was sent: an image goes only when it asks for it.
-  std::string _imeSourceSaid;           // the id and fingerprint this session's server last heard
-  std::set<std::string> _imeIconsSent;  // the images this session's server was sent
+  // The client's input method (docs/ime.md): its state and every decision are
+  // ImeTypist's, the main window's for all of the session's windows. Main
+  // thread.
+  std::unique_ptr<ImeOutlets> _imeOutlets;
+  std::unique_ptr<ImeTypist> _ime;
 }
 
 - (instancetype)initWithTitle:(NSString*)title {
   if (!(self = [super init])) return nil;
+  _imeOutlets = std::make_unique<ImeOutlets>(self);
+  _ime = std::make_unique<ImeTypist>(*_imeOutlets, *_imeOutlets,
+                                     [] { return static_cast<int64_t>(rda_now_us() / 1000); });
   _upscaleWanted = -1;
   __weak RemoteWindowController* weakSelf = self;
   _picture = [[PicturePresenter alloc] initWithShow:^(IOSurfaceRef picture, uint64_t came) {
@@ -565,6 +571,7 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
 
 - (void)extraConnected {
   _extraLive = YES;
+  [self imeRoot]->_ime->SetLive([self number]);
   [self checkPictureSeen];
 }
 
@@ -922,7 +929,8 @@ static constexpr NSTimeInterval kHiddenFor = 2;
                                          selector:@selector(imeUpdateMode)
                                              name:kUseLocalInputMethodChanged
                                            object:nil];
-  [self imeReset];  // a new session: the server says again whether it offers it
+  _ime->Attach([self imeFacts]);
+  _ime->Reset();  // a new session: the server says again whether it offers it
   _session->DeliverMessages();  // (as it may have done by now: those waited)
   [NSNotificationCenter.defaultCenter addObserver:self
                                          selector:@selector(sendPictureMode)
@@ -939,11 +947,11 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   // method: typing with it then follows the keyboard language, as before.
   {
     __weak RemoteWindowController* weakSelf = self;
-    const uint64_t gen = _imeGen;
+    const uint64_t gen = _ime->session();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       RemoteWindowController* me = weakSelf;
-      if (!me || me->_imeGen != gen || !me->_session || me->_imeState) return;
-      me->_imeServerSilent = YES;
+      if (!me || me->_ime->session() != gen || !me->_session || me->_ime->heard()) return;
+      me->_ime->OnSilence();
       [me sendInputSource:YES];
     });
   }
@@ -982,7 +990,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   _viewer = _session->viewer();  // (none if this window got the session while it moved)
   [self hideStatus];
   [self releaseHeld];  // the new session never saw those keys go down
-  [self imeReset];     // nor the composition; its server says again what it offers
+  _ime->Reset();       // nor the composition; its server says again what it offers
   _desktopWanted = ready.desktop;
   _desktopBuilt = ready.desktop.has_value();
   if (_desktopBuilt) {
@@ -1009,7 +1017,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [NSNotificationCenter.defaultCenter removeObserver:self name:kPlaySoundChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kObserveChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kUseLocalInputMethodChanged object:nil];
-  [self imeReset];
+  if (_extraIndex < 0) _ime->Reset();
   [NSNotificationCenter.defaultCenter removeObserver:self name:kStatsChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kUseAllDisplaysChanged object:nil];
   if (_keyMonitor) {
@@ -1019,6 +1027,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [self releaseHeld];
   _viewer = nullptr;
   _extraLive = NO;
+  _extraIndex < 0 ? _ime->Detach() : [self imeRoot]->_ime->Close([self number]);
   if (_session) {
     _session->Close();  // closes the extra displays' pictures too
     _trafficBase += _session->BytesReceived();
@@ -1144,457 +1153,108 @@ static constexpr NSTimeInterval kHiddenFor = 2;
 }
 
 // ---- the client's input method (docs/ime.md) ------------------------------
+// What happens goes to the main window's ImeTypist; what it says is done here.
 
-// The session's state lives in the main window's controller.
 - (RemoteWindowController*)imeRoot {
   return _extraIndex >= 0 && _parent ? _parent : self;
 }
 
-// Forgets the session's input method state (no message: the session it
-// belonged to is gone or new).
-- (void)imeReset {
-  if (_imeMarked) [[_imeView imeContext] discardMarkedText];
-  _imeState.reset();
-  _imeMode = NO;
-  _imeMarked = nil;
-  _imeEvent = nil;
-  _imeTaken.clear();
-  _imeLastCaret = NSZeroRect;
-  _imeModeSaid = NO;
-  _imeServerSilent = NO;
-  ++_imeGen;
-  _imeClicked = NO;
-  _imeField = 0;
-  _imeLastApp.clear();
-  _imeDropInsert = NO;
-  _imeAhead.reset();
-  _imePixelsPerUnit = 0;
-  _imeKeyId = 0;  // the server numbers them from 1 again too
-  _imeBackSeen = _imeTypedSeen = _imeAck = 0;
-  _imeCollecting = _imeCapture = NO;
-  _imeCollected.clear();
-  _imeCaptured.clear();
-  _imeKeys.clear();
-  _imeJudgedSeen = 0;
-  _imeHolding = NO;
-  _imeHeld.clear();
-  _imeSourceSaid.clear();
-  _imeIconsSent.clear();
-  [self imeOfferChanged];  // no session's field any more: not a text field for macOS
+// This window for ImeTypist: 0 the main one, 1 and up the extra displays.
+- (int)number {
+  return static_cast<int>(_extraIndex) + 1;
 }
 
-- (void)imeSend:(rdm::ImeInput)m {
-  if (!_session) return;
-  m.ack = _imeAck;
-  if (_imeCollecting && (m.kind == rdm::ImeInput::Kind::kMark || m.kind == rdm::ImeInput::Kind::kCommit ||
-                         m.kind == rdm::ImeInput::Kind::kCancel)) {
-    _imeCollected.push_back(std::move(m));  // goes over with the key (imeKey:from:)
-    return;
-  }
+- (RemoteWindowController*)windowNumbered:(int)n {
+  if (n == 0) return self;
+  return n > 0 && static_cast<NSUInteger>(n) <= _extras.count ? _extras[static_cast<NSUInteger>(n) - 1] : nil;
+}
+
+- (NSTextInputContext*)imeContextOf:(int)window {
+  RemoteWindowController* w = [self windowNumbered:window];
+  return w ? [w->_view imeContext] : nil;
+}
+
+- (ImeTypist::Facts)imeFacts {
+  rda_input_source_info cur{};
+  cur.struct_size = sizeof(cur);
+  return {.local = UseLocalInputMethod(),
+          .composes = rda_current_input_source(&cur) == RDA_OK && cur.input_method != 0,
+          .observing = gObserveOnly};
+}
+
+- (void)imeUpdateMode {
+  if (_extraIndex < 0) _ime->Update([self imeFacts]);
+}
+
+- (void)imeSend:(const rdm::ImeInput&)m {
   const std::string p = rdm::EncodeImeInput(m);
   _session->SendInputMessage(rdm::kImeMessageType, reinterpret_cast<const uint8_t*>(p.data()), p.size());
 }
 
-// Whether keys should go to this Mac's input method now, and telling the
-// server when that changes.
-- (void)imeUpdateMode {
-  if (_extraIndex >= 0) return;
-  rda_input_source_info cur{};
-  cur.struct_size = sizeof(cur);
-  const BOOL was_im = _imeLocalIsIM;
-  _imeLocalIsIM = rda_current_input_source(&cur) == RDA_OK && cur.input_method != 0;
-  if (was_im && !_imeLocalIsIM && _imeMarked) [self imeUnmark];  // switched away mid-composition
-  // The server stays on RDMachine Input whatever this Mac is on: with ABC
-  // here the keys go as keys and pass through it as ABC there. Only the
-  // setting and what the server can do decide it: a password field or
-  // observing does not, as each change of the mode switches the server's
-  // input source (6.5.0).
-  const BOOL want = UseLocalInputMethod() && _viewer && _imeState && _imeState->available;
-  if (_imeMarked && (!want || !_imeState->client || _imeState->secure)) {
-    _imeDropInsert = YES;
-    [[_imeView imeContext] discardMarkedText];
-    [self imeSend:{rdm::ImeInput::Kind::kCancel, ++_imeSeq}];
-    _imeMarked = nil;
-  }
-  // Said once per session even when it is off: a server an earlier session
-  // left on RDMachine Input puts the input source from before back.
-  if (want == _imeMode && (_imeModeSaid || !_imeState)) {
-    [self imeOfferChanged];
-    if (_imeHolding && ![self imeJudged]) [self imeLetHeldGo];
-    [self imeSaySource];
-    return;
-  }
-  _imeModeSaid = YES;
-  _imeMode = want;
-  _imeTaken.clear();
-  _imeSourceSaid.clear();  // the server let go of it with the mode: said again once it is on
-  rdm::ImeInput m{rdm::ImeInput::Kind::kMode, ++_imeSeq};
-  m.mode_on = want;
-  [self imeSend:m];
-  NSLog(@"this Mac's input method: %@", want ? @"on (the server is on RDMachine Input)" : @"off");
+- (void)imeSendKey:(const rdm::ImeKeyEvent&)e {
+  rda_input_event ev = Event(static_cast<rda_input_kind>(e.kind));
+  ev.code = e.code;
+  ev.modifiers = e.modifiers;
+  _session->SendInput(ev);
+}
+
+- (void)imeModeChanged:(BOOL)on {
+  NSLog(@"this Mac's input method: %@", on ? @"on (the server is on RDMachine Input)" : @"off");
   [self renderStats];
-  if (!want) {
+  if (!on) {
     _sentInputSource.clear();
     [self sendInputSource:YES];  // the server follows this Mac's input source again
   }
-  [self imeOfferChanged];
-  if (_imeHolding && ![self imeJudged]) [self imeLetHeldGo];
-  [self imeSaySource];  // after the mode: the server shows it only in the mode
 }
 
-// This Mac's input source icons by input source id, drawn once in this
-// process: fingerprint and PNG (empty: it has none). Main thread.
-static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeIcons() {
-  static auto* icons = new std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>();
-  return *icons;
-}
-
-// 7.1.0 (docs/ime.md): which input source this Mac types with, for the
-// server's menu bar icon. Said by its icon's fingerprint when it changes;
-// the image goes once the server asks for it (imeSendIcon:).
-- (void)imeSaySource {
-  if (_extraIndex >= 0 || !_session || !_imeMode || !_imeState || !_imeState->badge || gObserveOnly) return;
-  const std::string sid = CurrentInputSourceId();
-  if (sid.empty()) return;
-  auto& icons = ImeIcons();
-  auto it = icons.find(sid);
-  if (it == icons.end()) {
-    std::vector<uint8_t> png = InputSourceIconPng(sid);
-    std::string fp = png.empty() ? std::string() : rdm::ImeIconFingerprint(png);
-    it = icons.emplace(sid, std::make_pair(std::move(fp), std::move(png))).first;
+// Someone types here: whatever macOS says of the window, it is seen; and what
+// the key does is waited for (操作到画面).
+- (void)keyGoes:(const rdm::ImeKeyEvent&)e from:(int)window {
+  RemoteWindowController* w = [self windowNumbered:window];
+  if (!w) return;
+  if (w->_picturePaused) {
+    w->_screensOff = NO;
+    [w setPicturePaused:NO];
   }
-  const std::string said = sid + "\n" + it->second.first;
-  if (said == _imeSourceSaid) return;
-  _imeSourceSaid = said;
-  rdm::ImeInput m;
-  m.kind = rdm::ImeInput::Kind::kSource;
-  m.seq = _imeSeq;  // not one of the numbered messages
-  m.source_id = sid;
-  m.icon = it->second.first;
-  [self imeSend:m];
-}
-
-// The server does not have this icon (ImeState need_icon): its image, once
-// in the session (one it refused is not sent again).
-- (void)imeSendIcon:(const std::string&)fingerprint {
-  if (_extraIndex >= 0 || !_session || _imeIconsSent.count(fingerprint)) return;
-  for (const auto& [sid, icon] : ImeIcons()) {
-    if (icon.first != fingerprint || icon.second.empty()) continue;
-    _imeIconsSent.insert(fingerprint);
-    rdm::ImeInput m;
-    m.kind = rdm::ImeInput::Kind::kSource;
-    m.seq = _imeSeq;
-    m.source_id = sid;
-    m.icon = fingerprint;
-    m.png = icon.second;
-    [self imeSend:m];
-    return;
-  }
-}
-
-// From the key monitor (any of the session's windows): YES when the input
-// method took the key, or it is the key-up of one it took.
-- (BOOL)imeTakes:(NSEvent*)e from:(RemoteWindowController*)window {
-  if (!_imeMode || (e.type != NSEventTypeKeyDown && e.type != NSEventTypeKeyUp)) return NO;
-  if (gObserveOnly) return NO;  // observing: nothing is typed over there (rawKey sends nothing either)
-  // Keys go as keys where nothing over there takes text, or in a password
-  // field (secure input), as with a keyboard on that Mac: no input method
-  // composes there. The server stays on RDMachine Input, which passes them
-  // through (6.5.3).
-  if (e.type == NSEventTypeKeyDown && (!_imeState || !_imeState->client || _imeState->secure)) return NO;
-  if (!_imeLocalIsIM && e.type == NSEventTypeKeyDown) return NO;  // ABC here: a key as a key
-  if (e.type == NSEventTypeKeyUp) {
-    if (!_imeTaken.count(e.keyCode)) return NO;
-    _imeTaken.erase(e.keyCode);
-    return YES;
-  }
-  // Shortcuts go as keys, as they do past an input method on this Mac; a
-  // composition under way goes in first.
-  if (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) {
-    if (_imeMarked) [self imeUnmark];
-    return NO;
-  }
-  RemoteView* view = window->_view;
-  if (_imeView && _imeView != view && _imeMarked) [self imeUnmark];
-  _imeView = view;
-  _imeDropInsert = NO;  // what the input method puts in from here on is this key's
-  _imeEvent = e;
-  _imeEventRaw = NO;
-  const BOOL handled = [[view imeContext] handleEvent:e];
-  _imeEvent = nil;
-  if (!handled || _imeEventRaw) return NO;  // a key as a key (arrows, Return, Delete when not composing)
-  _imeTaken.insert(e.keyCode);
-  return YES;
-}
-
-// Keys go over numbered, for the server to judge as they arrive (6.6.0).
-- (BOOL)imeJudged {
-  return _imeMode && _imeState && _imeState->keys && _session;
-}
-
-// A key, numbered: how this Mac handled it, by what the server last said
-// (imeTakes, rawKey), goes over in one message with what its input method
-// said meanwhile, for the server to judge as it arrives (docs/ime.md).
-- (void)imeKey:(NSEvent*)e from:(RemoteWindowController*)window {
-  if (_imeHolding) {
-    // One sent before this Mac heard of the text field over there may still
-    // come back: this one goes in after it, as on that Mac.
-    _imeHeld.push_back({e, window, window->_releaseGen});
-    return;
-  }
-  const uint64_t key_id = ++_imeKeyId;
-  ImeKeyRecord rec;
-  rec.id = key_id;
-  rec.event = e;
-  rec.window = window;
-  rec.held = window->_heldKeys;
-  rec.taken = _imeTaken;
-  rec.releases = window->_releaseGen;
-  _imeKeys.push_back(std::move(rec));
-  while (_imeKeys.size() > kImeKeysKept) _imeKeys.pop_front();
-  const BOOL down = e.type == NSEventTypeKeyDown;
-  // A key-down whose way goes by whether a text field over there takes text
-  // (imeTakes): what this Mac takes that to be.
-  std::optional<bool> field;
-  if (down && _imeLocalIsIM && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
-    field = _imeState && _imeState->client && !_imeState->secure;
-  }
-  _imeCollecting = YES;
-  _imeCollected.clear();
-  const BOOL took = [self imeTakes:e from:window];
-  _imeCollecting = NO;
-  rdm::ImeInput k;
-  k.kind = rdm::ImeInput::Kind::kKey;
-  k.key = key_id;
-  k.im = took;
-  k.field = took ? std::optional<bool>(true) : field;
-  if (took) {
-    if (!down) return;  // the key-up of one the input method took: nothing goes
-    rda_input_event ev;
-    if ([window keyEventOf:e into:&ev]) k.events.push_back({static_cast<uint32_t>(ev.kind), ev.code, ev.modifiers});
-  } else {
-    _imeCapture = YES;
-    _imeCaptured.clear();
-    [window rawKey:e];
-    _imeCapture = NO;
-    for (const rda_input_event& ev : _imeCaptured) {
-      k.events.push_back({static_cast<uint32_t>(ev.kind), ev.code, ev.modifiers});
-    }
-    _imeCaptured.clear();
-  }
-  k.then = std::move(_imeCollected);
-  _imeCollected.clear();
-  if (!k.im && k.events.empty() && k.then.empty()) return;  // nothing goes (Fn, say)
-  if (!_imeKeys.empty() && _imeKeys.back().id == key_id) {
-    _imeKeys.back().raw_no_field = !k.im && k.field && !*k.field;
-    _imeKeys.back().im = k.im;
-    _imeKeys.back().ack = _imeAck;
-  }
-  k.seq = _imeSeq;  // not a message of its own: what it holds has its numbers
-  [self imeSend:k];
-}
-
-// A key-down this Mac sent before it heard of a text field over there, not
-// judged yet when the server last said, that the server gives back if a
-// field takes input methods there when it comes: one sent as a key, taking
-// it that none did, or one of a composition that went nowhere.
-- (BOOL)imeAwaitsJudgement {
-  for (auto it = _imeKeys.rbegin(); it != _imeKeys.rend() && it->id > _imeJudgedSeen; ++it) {
-    if (it->raw_no_field || (it->im && it->ack < _imeTypedSeen)) return YES;
-  }
-  return NO;
-}
-
-// The keys held meanwhile go in, in order.
-- (void)imeLetHeldGo {
-  _imeHolding = NO;
-  std::vector<ImeHeldKey> held;
-  held.swap(_imeHeld);
-  NSMutableSet<RemoteWindowController*>* late = [NSMutableSet set];
-  for (const ImeHeldKey& h : held) {
-    RemoteWindowController* w = h.window;
-    if (!w || !_session) continue;
-    [w key:h.event];
-    if (h.releases != w->_releaseGen) [late addObject:w];
-  }
-  [self imeLetGoAfter:late];
-}
-
-// Windows that lost the focus (releaseHeld) after keys that went in only now:
-// nothing stays down over there, as when they lost it.
-- (void)imeLetGoAfter:(NSSet<RemoteWindowController*>*)late {
-  for (RemoteWindowController* w in late) [w releaseHeld];
-  if (late.count) _imeTaken.clear();
-}
-
-// What the server said about this Mac's keys (6.6.0): it judged some
-// otherwise than they were sent, or how far it has judged them.
-- (void)imeHeard:(const rdm::ImeState&)s {
-  _imeJudgedSeen = std::max(_imeJudgedSeen, s.judged);
-  const BOOL typed = s.typed > _imeTypedSeen;
-  const BOOL back = s.back > _imeBackSeen;
-  if (typed || back) {
-    _imeTypedSeen = std::max(_imeTypedSeen, s.typed);
-    _imeBackSeen = std::max(_imeBackSeen, s.back);
-    _imeAck = std::max(_imeTypedSeen, _imeBackSeen);
-    // The composition went nowhere there (its keys were typed as keys), or
-    // it is made again below: dropped here without a word, and what this
-    // Mac's input method may put in for that is not sent. (Keys typed while
-    // one could still come back are held, so a composition is rarely here.)
-    if (_imeMarked) {
-      _imeDropInsert = YES;
-      [[_imeView imeContext] discardMarkedText];
-      _imeMarked = nil;
-    }
-    _imeAhead.reset();
-  }
-  if (back) {
-    // The keys from s.back on, all sent before this was heard, were not
-    // used: handled again first, in order, as things stood before the first
-    // of them; the keys held meanwhile go after them.
-    auto first = std::find_if(_imeKeys.begin(), _imeKeys.end(),
-                              [&](const ImeKeyRecord& r) { return r.id >= s.back; });
-    if (first != _imeKeys.end()) {
-      std::vector<ImeKeyRecord> again(std::make_move_iterator(first), std::make_move_iterator(_imeKeys.end()));
-      _imeKeys.erase(first, _imeKeys.end());
-      if (RemoteWindowController* w = again.front().window) w->_heldKeys = again.front().held;
-      _imeTaken = again.front().taken;
-      const BOOL holding = _imeHolding;
-      _imeHolding = NO;
-      NSMutableSet<RemoteWindowController*>* late = [NSMutableSet set];
-      for (const ImeKeyRecord& r : again) {
-        RemoteWindowController* w = r.window;
-        if (!w || !_session) continue;
-        [w key:r.event];  // numbered again (or as before, should the mode have ended)
-        if (r.releases != w->_releaseGen) [late addObject:w];
-      }
-      _imeHolding = holding;
-      [self imeLetGoAfter:late];
-    }
-  }
-  // While a key sent before this Mac heard of the text field over there may
-  // still come back, the keys typed meanwhile wait: composed now, they would
-  // go to the input method before it.
-  if ([self imeJudged] && s.client && !s.secure && [self imeAwaitsJudgement]) {
-    _imeHolding = YES;
-  } else if (_imeHolding || !_imeHeld.empty()) {
-    [self imeLetHeldGo];
-  }
+  if (e.kind != RDA_INPUT_KEY_DOWN) return;
+  const uint64_t now = rda_now_us();
+  if (w->_inputPendingUs == 0 && now - w->_lastFrameUs.load() > 150'000) w->_inputPendingUs = now;
 }
 
 - (void)imeMark:(NSString*)text selected:(NSRange)sel {
-  RemoteWindowController* root = [self imeRoot];
-  if (root != self) return [root imeMark:text selected:sel];
-  if (text.length > 0) _imeDropInsert = NO;  // a new composition: the input method moved on
-  if (text.length == 0) {
-    if (_imeMarked) [self imeSend:{rdm::ImeInput::Kind::kCancel, ++_imeSeq}];
-    _imeMarked = nil;
-  } else {
-    if (!_imeMarked) _imeComposingSeq = _imeSeq + 1;
-    _imeMarked = [text copy];
-    rdm::ImeInput m{rdm::ImeInput::Kind::kMark, ++_imeSeq, text.UTF8String ?: ""};
-    if (sel.location != NSNotFound && NSMaxRange(sel) <= text.length) {
-      m.sel_location = static_cast<uint32_t>(sel.location);
-      m.sel_length = static_cast<uint32_t>(sel.length);
-    } else {
-      m.sel_location = static_cast<uint32_t>(text.length);
-    }
-    [self imeSend:m];
-  }
+  std::optional<rdm::ImeRange> s;
+  if (sel.location != NSNotFound) s = rdm::ImeRange{static_cast<uint32_t>(sel.location), static_cast<uint32_t>(sel.length)};
+  [self imeRoot]->_ime->OnMark(text.UTF8String ?: "", static_cast<uint32_t>(text.length), s);
 }
 
 - (void)imeInsert:(NSString*)text {
-  RemoteWindowController* root = [self imeRoot];
-  if (root != self) return [root imeInsert:text];
-  if (_imeDropInsert) return;  // its answer to discardMarkedText (see _imeDropInsert)
-  _imeMarked = nil;
-  if (text.length) {
-    [self imeSend:{rdm::ImeInput::Kind::kCommit, ++_imeSeq, text.UTF8String ?: ""}];
-    [self imeGuessAhead:text];
-  }
+  [self imeRoot]->_ime->OnInsert(text.UTF8String ?: "");
 }
 
-// The caret after `text`, for the composition that may start before the
-// server's answer (see _imeAhead).
-- (void)imeGuessAhead:(NSString*)text {
-  if (!_imeState || !_imeState->client) return;
-  const std::optional<rdm::ImeRect> from = _imeAhead ? _imeAhead : _imeState->caret;
-  if (!from) return;
-  if (!_imeAhead) {
-    _imeAheadFromX = from->x;
-    _imeAheadUnits = 0;
-  }
-  const double units = [text sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:100]}].width;
-  // Before any commit was measured: text about 0.8 of the line height.
-  const double per_unit = _imePixelsPerUnit > 0 ? _imePixelsPerUnit : from->height * 0.8 / 100.0;
-  rdm::ImeRect r = *from;
-  r.x += static_cast<int32_t>(std::lround(units * per_unit));
-  _imeAhead = r;
-  _imeAheadSeq = _imeSeq;
-  _imeAheadUnits += units;
-}
-
-// The input method gives the key back (it is not composing, or it is a key
-// it has no use for): it goes to the server as a key.
 - (void)imeCommand {
-  RemoteWindowController* root = [self imeRoot];
-  if (root != self) return [root imeCommand];
-  if (_imeEvent) _imeEventRaw = YES;
+  [self imeRoot]->_ime->OnCommand();
 }
 
-// The composition goes in as it stands.
 - (void)imeUnmark {
-  RemoteWindowController* root = [self imeRoot];
-  if (root != self) return [root imeUnmark];
-  if (!_imeMarked) return;
-  NSString* text = _imeMarked;
-  // Dropped over here, put in by us: once, whether or not the input method
-  // also answers the discard by putting it in.
-  _imeDropInsert = YES;
-  [[_imeView imeContext] discardMarkedText];
-  _imeDropInsert = NO;
-  [self imeInsert:text];
-  _imeDropInsert = YES;  // its answer may also come a little later
+  [self imeRoot]->_ime->OnUnmark();
 }
 
-// A click: the composition is dropped on both sides first (the click may
-// move the caret or the focus over there).
 - (void)imeMouseDown {
-  RemoteWindowController* root = [self imeRoot];
-  if (root != self) return [root imeMouseDown];
-  _imeAhead.reset();  // the caret goes where the click is
-  _imeLastClick = NSEvent.mouseLocation;
-  _imeClicked = YES;
-  if (!_imeMarked) return;
-  _imeDropInsert = YES;  // dropped on both sides: nothing of it goes in
-  [[_imeView imeContext] discardMarkedText];
-  _imeMarked = nil;
-  [self imeSend:{rdm::ImeInput::Kind::kCancel, ++_imeSeq}];
+  const NSPoint p = NSEvent.mouseLocation;
+  [self imeRoot]->_ime->OnClick({p.x, p.y});
 }
 
 - (BOOL)imeOffersText {
-  RemoteWindowController* root = [self imeRoot];
-  return root->_imeMode && root->_imeState && root->_imeState->client && !root->_imeState->secure && !gObserveOnly;
-}
-
-// AppKit asks -inputContext again at the end of the event loop's pass; this
-// makes sure there is one when the offer changed without an event here (a
-// message from the server).
-- (void)imeOfferChanged {
-  const BOOL offers = [self imeOffersText];
-  if (offers == _imeOffered) return;
-  _imeOffered = offers;
-  [NSApp setWindowsNeedUpdate:YES];
-  [NSApp updateWindows];
+  return [self imeRoot]->_ime->OffersText();
 }
 
 - (BOOL)imeHasMarked {
-  return [self imeRoot]->_imeMarked != nil;
+  return [self imeRoot]->_ime->composing();
 }
 
 - (NSRange)imeMarkedRange {
-  NSString* m = [self imeRoot]->_imeMarked;
-  return m ? NSMakeRange(0, m.length) : NSMakeRange(NSNotFound, 0);
+  const ImeTypist& ime = *[self imeRoot]->_ime;
+  return ime.composing() ? NSMakeRange(0, ime.length()) : NSMakeRange(NSNotFound, 0);
 }
 
 // A rectangle in the pixels of this window's picture, in screen points.
@@ -1612,25 +1272,16 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
 - (NSRect)imeCaretRect {
   RemoteWindowController* root = [self imeRoot];
   if (root != self) return [root imeCaretRect];
-  if (_imeState && (_imeAhead || _imeState->caret)) {
-    const rdm::ImeRect& c = _imeAhead ? *_imeAhead : *_imeState->caret;
-    RemoteWindowController* w = nil;
-    if (c.display == 0) {
-      w = self;
-    } else if (c.display > 0 && static_cast<NSUInteger>(c.display) <= _extras.count) {
-      w = _extras[static_cast<NSUInteger>(c.display) - 1];
-    }
+  if (const rdm::ImeRect* c = _ime->Caret()) {
     NSRect r;
-    if (w && [w screenRectOfStream:c out:&r]) {
-      _imeLastCaret = r;
+    if ([[self windowNumbered:c->display] screenRectOfStream:*c out:&r]) {
+      _ime->Shown({r.origin.x, r.origin.y, r.size.width, r.size.height});
       return r;
     }
   }
-  if (!NSIsEmptyRect(_imeLastCaret) || _imeLastCaret.size.height > 0) return _imeLastCaret;
-  // A field that has not said where its caret is yet (Chromium, just
-  // focused): it is about where the click that focused it was.
-  const NSPoint p = _imeClicked ? _imeLastClick : NSEvent.mouseLocation;
-  return NSMakeRect(p.x, p.y - 20, 1, 20);
+  const NSPoint p = NSEvent.mouseLocation;
+  const auto r = _ime->Fallback({p.x, p.y});
+  return NSMakeRect(r.x, r.y, r.w, r.h);
 }
 
 // Transport thread -> main thread.
@@ -1639,57 +1290,9 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   const rdm::ImeState copy = s;
   dispatch_async(dispatch_get_main_queue(), ^{
     RemoteWindowController* me = weakSelf;
-    if (!me || !me->_session) return;
-    std::optional<rdm::ImeRect> before = me->_imeState ? me->_imeState->caret : std::nullopt;
-    if (me->_imeAhead) {
-      // The server's answer to the commits: a caret that already reflects
-      // them (seq is what the server's input method had put in when it found
-      // that caret, 6.4.0). Their real width teaches the guess.
-      const bool answered = copy.caret && copy.seq >= me->_imeAheadSeq;
-      if (answered || !copy.client) {
-        if (answered && copy.caret->display == me->_imeAhead->display && copy.caret->y == me->_imeAhead->y &&
-            me->_imeAheadUnits > 0) {
-          const double dx = copy.caret->x - me->_imeAheadFromX;
-          const double guess = copy.caret->height * 0.8 / 100.0;
-          if (dx > 0 && dx / me->_imeAheadUnits > guess / 3 && dx / me->_imeAheadUnits < guess * 3) {
-            me->_imePixelsPerUnit = dx / me->_imeAheadUnits;
-          }
-        }
-        before = me->_imeAhead;  // what the input method was given
-        me->_imeAhead.reset();
-      }
-    }
-    // Another text field over there: where the last one's caret was means
-    // nothing for it. The same field let go and taken again (macOS does that
-    // within a millisecond) keeps it; a server before 6.4.0 does not number
-    // fields, then only another app named counts.
-    if (copy.field != 0) {
-      if (copy.field != me->_imeField) me->_imeLastCaret = NSZeroRect;
-      me->_imeField = copy.field;
-    } else if (!copy.app.empty()) {
-      if (copy.app != me->_imeLastApp) me->_imeLastCaret = NSZeroRect;
-      me->_imeLastApp = copy.app;
-    }
-    me->_imeState = copy;
-    if (copy.ended && me->_imeMarked) {
-      // Ended over there (a click, another app): this Mac's input method lets
-      // go too, and what it may put in for that is not sent.
-      me->_imeDropInsert = YES;
-      [[me->_imeView imeContext] discardMarkedText];
-      me->_imeMarked = nil;
-    }
-    [me imeUpdateMode];
-    [me imeHeard:copy];
-    if (!copy.need_icon.empty()) [me imeSendIcon:copy.need_icon];
-    // A new position for the composition under way: the candidate window
-    // moves. A caret that reflects everything before the composition's first
-    // mark (the commit just before it, say) is where it starts.
-    if (me->_imeMarked && copy.caret != before && copy.seq + 1 >= me->_imeComposingSeq) {
-      [[me->_imeView imeContext] invalidateCharacterCoordinates];
-    }
+    if (me && me->_session) me->_ime->OnState(copy, [me imeFacts]);
   });
 }
-
 
 // Main thread. Tells the server which input source this Mac uses, unless it
 // already knows (`force`: say it anyway, e.g. when the session starts).
@@ -1700,8 +1303,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   // at every connection is what lost the text field over there). Only a
   // server that cannot take this Mac's input method follows the keyboard
   // language instead, as does one that says nothing about it.
-  if (UseLocalInputMethod() && !(_imeState ? !_imeState->available : _imeServerSilent)) return;
-  if (_imeMode) return;  // the server stays on RDMachine Input meanwhile
+  if (!_ime->FollowsLanguage()) return;
   rda_input_source_info cur{};
   cur.struct_size = sizeof(cur);
   if (rda_current_input_source(&cur) != RDA_OK) return;
@@ -1713,7 +1315,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   // with the input method's mode messages, so a switch back to sync is never
   // overtaken by the sync itself (the server ignores sync while it is on
   // RDMachine Input). Older servers: the message channel, as before.
-  rda_status st = _imeState ? _session->SendInputMessage(rdm::kInputSourceMessageType, bytes, payload.size())
+  rda_status st = _ime->heard() ? _session->SendInputMessage(rdm::kInputSourceMessageType, bytes, payload.size())
                             : RDA_ERR_UNSUPPORTED;
   if (st == RDA_ERR_UNSUPPORTED) st = _session->SendMessage(rdm::kInputSourceMessageType, bytes, payload.size());
   if (st == RDA_OK) _sentInputSource = cur.id;
@@ -1802,7 +1404,7 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
 
 - (void)windowDidResignKey:(NSNotification*)note {
   [self releaseHeld];
-  [self imeRoot]->_imeTaken.clear();
+  [self imeRoot]->_ime->OnFocusLost();
 }
 
 // Transport thread -> main thread.
@@ -1961,6 +1563,10 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
 }
 
 - (BOOL)sendGesture:(const rda_input_event&)ev {
+  if (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_KEY_UP) {  // one made here, not typed (quickLookWithEvent:)
+    [self imeRoot]->_ime->Pass([self number], {static_cast<uint32_t>(ev.kind), ev.code, ev.modifiers});
+    return YES;
+  }
   if (gObserveOnly && !_releasing) return YES;  // observing: the server gets no input
   // Someone points or types here: whatever macOS says of the window, it is seen.
   if (_picturePaused && !_releasing) {
@@ -1978,83 +1584,24 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
   switch (ev.kind) {
     case RDA_INPUT_MOUSE_DOWN: _heldButtons.insert(ev.code); break;
     case RDA_INPUT_MOUSE_UP: _heldButtons.erase(ev.code); break;
-    case RDA_INPUT_KEY_DOWN: _heldKeys.insert(ev.code); break;
-    case RDA_INPUT_KEY_UP: _heldKeys.erase(ev.code); break;
     default: break;
   }
-  if (ev.kind != RDA_INPUT_KEY_DOWN && ev.kind != RDA_INPUT_KEY_UP) {
-    _lastX = ev.x;
-    _lastY = ev.y;
-  }
-  if (_extraIndex >= 0 && (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_KEY_UP) && _parent) {
-    // Keys go through the main picture's connection whichever window has
-    // them (they go to the focused app, not to a display): there they stay
-    // in order with the input method's text (docs/ime.md).
-    [_parent send:ev];
-  } else if (_extraIndex >= 0) {
+  _lastX = ev.x;
+  _lastY = ev.y;
+  if (_extraIndex >= 0) {
     return [_parent sendExtra:static_cast<NSUInteger>(_extraIndex) event:ev] != RDA_ERR_UNSUPPORTED;
-  } else if (_imeCapture && (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_KEY_UP)) {
-    _imeCaptured.push_back(ev);  // goes over with the key's number (imeKey:from:)
-  } else {
-    return _session->SendInput(ev) != RDA_ERR_UNSUPPORTED;
   }
-  return YES;
+  return _session->SendInput(ev) != RDA_ERR_UNSUPPORTED;
 }
 
 - (void)key:(NSEvent*)e {
-  RemoteWindowController* root = [self imeRoot];
-  if ([root imeJudged]) return [root imeKey:e from:self];
-  if ([root imeTakes:e from:self]) return;
-  [self rawKey:e];
-}
-
-// The key as rawKey sends a key-down or key-up (NO: no HID code, e.g. Fn).
-- (BOOL)keyEventOf:(NSEvent*)e into:(rda_input_event*)out {
-  rda_input_event ev = Event(e.type == NSEventTypeKeyDown ? RDA_INPUT_KEY_DOWN : RDA_INPUT_KEY_UP);
-  ev.modifiers = Modifiers(e.modifierFlags);
-  ev.code = rda_keycode_from_mac(e.keyCode);
-  if (ev.code == 0) return NO;
-  *out = ev;
-  return YES;
-}
-
-// A key as a key: the server's keyboard layout (and input method, without
-// the client's) makes it a character.
-- (void)rawKey:(NSEvent*)e {
-  rda_input_event ev = Event(RDA_INPUT_KEY_DOWN);
-  ev.modifiers = Modifiers(e.modifierFlags);
-  ev.code = rda_keycode_from_mac(e.keyCode);
-  if (ev.code == 0) return;  // no HID equivalent (e.g. Fn)
-  if (e.type == NSEventTypeFlagsChanged) {
-    const NSEventModifierFlags flag = FlagOfModifierKey(e.keyCode);
-    if (flag == 0) return;
-    if (flag == NSEventModifierFlagCapsLock) {
-      // One flagsChanged per press: the host toggles on a full press.
-      [self send:ev];
-      ev.kind = RDA_INPUT_KEY_UP;
-      [self send:ev];
-      return;
-    }
-    if (_heldKeys.count(ev.code)) {
-      ev.kind = RDA_INPUT_KEY_UP;
-    } else if (!(e.modifierFlags & flag)) {
-      return;
-    }
-  } else {
-    ev.kind = e.type == NSEventTypeKeyDown ? RDA_INPUT_KEY_DOWN : RDA_INPUT_KEY_UP;
-  }
-  [self send:ev];  // auto-repeat arrives as further key-downs
+  [self imeRoot]->_ime->OnKey(KeyOf(e, [self number]));
 }
 
 - (void)releaseHeld {
-  ++_releaseGen;
-  const std::set<uint32_t> keys = _heldKeys, buttons = _heldButtons;
+  [self imeRoot]->_ime->ReleaseKeys([self number]);
+  const std::set<uint32_t> buttons = _heldButtons;
   _releasing = YES;
-  for (uint32_t k : keys) {
-    rda_input_event ev = Event(RDA_INPUT_KEY_UP);
-    ev.code = k;
-    [self send:ev];
-  }
   for (uint32_t b : buttons) {
     rda_input_event ev = Event(RDA_INPUT_MOUSE_UP);
     ev.code = b;

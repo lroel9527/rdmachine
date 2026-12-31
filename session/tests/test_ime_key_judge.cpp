@@ -128,6 +128,23 @@ TEST(ImeKeyJudge, ALaterMistakeIsToldAgain) {
   EXPECT_TRUE(j.TakesMessage(0));
 }
 
+// The system ends the composition here (another field gets the focus) while
+// its next letter is on the way: that went in after the letters, with all of
+// them in it.
+TEST(ImeKeyJudge, WhatFollowsACompositionThatEndedHereGoesBack) {
+  ImeKeyJudge j;
+  ExpectTaken(j.OnKey(Im(1, 0), true), Keys::kNone);
+  j.OnEnded();
+  EXPECT_EQ(j.typed(), 1u);         // the client hears that it is over
+  EXPECT_FALSE(j.TakesMessage(0));  // a cancel of its own, sent before that
+  EXPECT_EQ(j.OnKey(Raw(2, 0), true).keys, Keys::kAsSent);  // a key-up is one all the same
+  const auto v = j.OnKey(Im(3, 0), true);
+  ExpectDropped(v);
+  EXPECT_TRUE(v.told);
+  EXPECT_EQ(j.back(), 3u);
+  ExpectTaken(j.OnKey(Im(4, 3), true), Keys::kNone);  // composed afresh
+}
+
 TEST(ImeKeyJudge, JudgedIsTheLastKeySeenEvenWhenNotUsed) {
   ImeKeyJudge j;
   EXPECT_TRUE(j.OnKey(Raw(4, 0, false), true).told);

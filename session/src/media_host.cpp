@@ -151,7 +151,10 @@ MediaHost::MediaHost(MediaHostOptions options)
       {
         std::lock_guard lock(ime_mu_);
         current = ime_.OnEnded(mark_id);
-        if (current) ime_.state().ended = true;
+        if (current) {
+          ime_.state().ended = true;
+          ime_keys_.OnEnded();  // what of it is still on its way does not go in again
+        }
       }
       if (ime_debug_) {
         Log("ime debug " + Millis() + " ended over there id=" + (mark_id ? std::to_string(*mark_id) : "-") +

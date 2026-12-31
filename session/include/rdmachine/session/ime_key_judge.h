@@ -18,6 +18,10 @@
 //   typed). The keys after it are judged the same way as they come; once a
 //   text field takes input methods again, the next one the client's input
 //   method took goes back (its composition was built on keys typed here).
+// - The system ended the client's composition here (a click, another field),
+//   and more of it is on its way: that goes on with letters that are in
+//   already. As if the composition had gone nowhere from there on (typed):
+//   the next key its input method took goes back (7.6.0).
 //
 // What the client sent before it heard of a back is not used at all (it
 // sends it again). Of what it sent before it heard of a typed, the keys are
@@ -54,6 +58,8 @@ class ImeKeyJudge {
   // field_now: a text field that takes input methods has the focus here,
   // and no password field (what the client would be told now).
   Verdict OnKey(const Key& k, bool field_now);
+  // The system ended the client's composition here: its letters are in.
+  void OnEnded() { typed_ = judged_; }
   // A mark, commit or cancel the client sent on its own (not with a key).
   bool TakesMessage(uint64_t ack) const { return ack >= back_ && ack >= typed_; }
 
