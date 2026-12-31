@@ -20,3 +20,26 @@ TEST(PictureMode, UnknownOrMistypedFieldsKeepDefaults) {
   EXPECT_FALSE(rdm::DecodePictureMode("not json"));
   EXPECT_FALSE(rdm::DecodePictureMode(""));
 }
+
+TEST(PictureControl, RoundTrip) {
+  for (bool paused : {false, true}) {
+    const auto m = rdm::DecodePictureControl(rdm::EncodePictureControl({paused}));
+    ASSERT_TRUE(m);
+    EXPECT_EQ(m->paused, paused);
+  }
+  EXPECT_EQ(rdm::EncodePictureControl({true}), R"({"paused":true})");
+  EXPECT_EQ(rdm::kPictureControlMessageType, 0x10016u);
+}
+
+TEST(PictureControl, WhatIsNotUnderstoodPausesNothing) {
+  // A picture that stands still although someone looks at it is the worse
+  // mistake.
+  auto m = rdm::DecodePictureControl(R"({"paused":"yes","later":1})");
+  ASSERT_TRUE(m);
+  EXPECT_FALSE(m->paused);
+  m = rdm::DecodePictureControl("{}");
+  ASSERT_TRUE(m);
+  EXPECT_FALSE(m->paused);
+  EXPECT_FALSE(rdm::DecodePictureControl("[true]"));
+  EXPECT_FALSE(rdm::DecodePictureControl("not json"));
+}

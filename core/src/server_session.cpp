@@ -39,6 +39,10 @@ struct Overloaded : Ts... {
 template <class... Ts>
 Overloaded(Ts...) -> Overloaded<Ts...>;
 
+// A client that lost the connection says so once its bye gets through again;
+// it is about to connect anew (docs/protocol.md, "bye").
+bool IsLoss(const std::string& bye_reason) { return bye_reason == "connection_lost" || bye_reason == "media_lost"; }
+
 AuthResult Refused(std::string code) {
   AuthResult r;
   r.error = std::move(code);
@@ -51,16 +55,16 @@ ServerSession::ServerSession(ServerDelegate& delegate, ServerGuards guards, std:
                              std::function<Clock::time_point()> now)
     : delegate_(delegate), guards_(guards), peer_ip_(std::move(peer_ip)), now_(std::move(now)) {}
 
-ServerSession::~ServerSession() { EndStarted(); }
+ServerSession::~ServerSession() { EndStarted(end_); }
 
-void ServerSession::EndStarted() {
+void ServerSession::EndStarted(SessionEnd how) {
   if (!started_) return;
   started_ = false;
-  delegate_.EndSession();
+  delegate_.EndSession(how);
 }
 
 ServerSession::Output ServerSession::Fail(const char* code, std::string message) {
-  EndStarted();
+  EndStarted(SessionEnd::kFinished);
   state_ = State::kClosed;
   Output out;
   out.send.push_back(Error{code, std::move(message)});
@@ -93,7 +97,7 @@ ServerSession::Output ServerSession::Handle(const Message& in) {
             if (state_ == State::kInSession) {
               // A new request replaces the running session, e.g. TCP after
               // UDP did not get through (docs/protocol.md).
-              EndStarted();
+              EndStarted(SessionEnd::kFinished);
               state_ = State::kExpectSessionRequest;
             }
             if (state_ != State::kExpectSessionRequest) return Fail("unexpected", "session_request not expected now");
@@ -107,13 +111,13 @@ ServerSession::Output ServerSession::Handle(const Message& in) {
             if (state_ == State::kExpectHello) return Fail("unexpected", "hello must come first");
             return {};
           },
-          [&](const Bye&) -> Output {
-            EndStarted();
+          [&](const Bye& m) -> Output {
+            EndStarted(IsLoss(m.reason) ? SessionEnd::kCutOff : SessionEnd::kFinished);
             state_ = State::kClosed;
             return {{}, true};
           },
           [&](const Error&) -> Output {
-            EndStarted();
+            EndStarted(SessionEnd::kFinished);
             state_ = State::kClosed;
             return {{}, true};
           },
@@ -237,7 +241,7 @@ ServerSession::Output ServerSession::Tick() {
     return {{SessionMoving{check.reason}}, false};
   }
   // kMoving: end the old session, then start again where the picture is now.
-  EndStarted();
+  EndStarted(SessionEnd::kFinished);
   std::string error;
   std::optional<SessionReady> ready = TryStart(last_request_, &error);
   if (ready) {

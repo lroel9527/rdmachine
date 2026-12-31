@@ -76,6 +76,7 @@
 - (instancetype)initExtraFor:(RemoteWindowController*)parent index:(NSUInteger)index screen:(NSScreen*)screen;
 - (void)sendExtra:(NSUInteger)index event:(const rda_input_event&)ev;
 - (void)extraConnected;
+- (void)pauseExtra:(NSUInteger)index paused:(BOOL)paused;
 - (void)toggleFullScreenFromExtra;
 - (void)endSession;
 - (void)send:(const rda_input_event&)ev;

@@ -52,6 +52,12 @@ class ControlTest : public ::testing::Test {
   std::unique_ptr<ControlServer> server_;
 };
 
+// How the session ended, once it has.
+std::optional<SessionEnd> WaitForEnd(FakeDelegate& d) {
+  for (int i = 0; i < 250 && !d.LastEnd(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  return d.LastEnd();
+}
+
 }  // namespace
 
 TEST(Tls, IdentityAndFingerprint) {
@@ -204,6 +210,31 @@ TEST_F(ControlTest, IdleConnectionGetsPingedThenClosed) {
   }
 }
 
+// The network is gone: the server hears nothing more, and the session it ran
+// ends as cut off.
+TEST_F(ControlTest, ASilentClientIsCutOff) {
+  server_.reset();
+  ControlServerOptions opts;
+  opts.bind_address = "127.0.0.1";
+  opts.port = 0;
+  opts.ping_interval_ms = 100;
+  opts.idle_timeout_ms = 400;
+  ControlServer server(delegate_, Identity(), opts);
+  std::string error;
+  ASSERT_TRUE(server.Start(&error)) << error;
+  ClientOptions o;  // as Options(), which needs server_
+  o.host = "127.0.0.1";
+  o.port = server.port();
+  o.client_name = "laptop";
+  o.auth.username = "alice";
+  o.auth.password = "secret";
+  o.trust_server = [](const std::string&) { return true; };
+  o.timeout_ms = 5000;
+  auto r = ConnectAndStartSession(o);
+  ASSERT_EQ(r.error, "") << r.detail;
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kCutOff);
+}
+
 // A session start that takes longer than the idle timeout (a desktop built
 // and given up on a slow Mac) is not taken for silence once it is done: the
 // client hears nothing for a while after session_ready either.
@@ -310,6 +341,52 @@ TEST_F(ControlTest, DisconnectFromTheServerSaysSo) {
   ASSERT_EQ(r.error, "") << r.detail;
   server_->CloseConnections();
   EXPECT_EQ(NextBye(*r.connection), "server_disconnected");
+}
+
+TEST_F(ControlTest, AClientThatVanishesIsCutOffAndOneThatSaysByeIsNot) {
+  // The connection just ends (the network, the client gone).
+  std::string error;
+  {
+    auto conn = TlsConnect("127.0.0.1", server_->port(), 5000, &error);
+    ASSERT_TRUE(conn) << error;
+    MessageChannel ch(*conn);
+    Auth a;
+    a.username = "alice";
+    a.password = "secret";
+    ch.Send(ClientHello{});
+    ch.Send(a);
+    ch.Send(SessionRequest{});
+    for (;;) {
+      auto m = ch.Receive(5000);
+      ASSERT_EQ(m.status, MessageChannel::Received::kMessage);
+      if (std::holds_alternative<SessionReady>(*m.message)) break;
+    }
+    conn->Shutdown();
+  }
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kCutOff);
+
+  delegate_.last_end.reset();
+  auto r = ConnectAndStartSession(Options());
+  ASSERT_EQ(r.error, "") << r.detail;
+  r.connection->Close("user_closed");
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kFinished);
+
+  // The user at the server disconnects it: nobody is expected back.
+  delegate_.last_end.reset();
+  r = ConnectAndStartSession(Options());
+  ASSERT_EQ(r.error, "") << r.detail;
+  server_->CloseConnections();
+  EXPECT_EQ(WaitForEnd(delegate_), SessionEnd::kFinished);
+}
+
+TEST_F(ControlTest, ATakenOverSessionIsCutOff) {
+  // Its desktop goes on to the client that takes over: often the same one,
+  // back before the server noticed that it was gone.
+  auto first = ConnectAndStartSession(Options());
+  ASSERT_EQ(first.error, "") << first.detail;
+  auto second = ConnectAndStartSession(Options());
+  ASSERT_EQ(second.error, "") << second.detail;
+  EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kCutOff);
 }
 
 TEST_F(ControlTest, StoppingTheServerSaysSo) {

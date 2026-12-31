@@ -102,6 +102,10 @@ class RemoteSession {
   void SetAudioPaused(bool paused);
   // Paused now, for whichever reason.
   bool audio_paused() const { return sent_paused_; }
+  // Nobody can see the main picture (its window is hidden): the server sends
+  // none until it is seen again (kPictureControlMessageType; an older server
+  // goes on sending). Said again after a move. Thread-safe.
+  void SetPicturePaused(bool paused);
   // Whether the current session plays sound (a player is running).
   bool audio_playing() const;
   // Whether this session asked for sound (Options::audio), and the protocol
@@ -125,6 +129,8 @@ class RemoteSession {
   bool ConnectExtra(size_t i, rda_viewer_config config, std::string* error);
   // Input for extra display i (its coordinates are its own picture's).
   rda_status SendExtraInput(size_t i, const rda_input_event& ev);
+  // SetPicturePaused for extra display i.
+  void SetExtraPicturePaused(size_t i, bool paused);
   void CloseExtras();
   // Sends bye and tears everything down. Not from on_ended or a viewer callback.
   void Close();
@@ -163,6 +169,7 @@ class RemoteSession {
   std::atomic<bool> output_muted_{false};  // this computer's output is muted (KeepAlive checks)
   std::atomic<bool> sent_paused_{false};   // what the server was last told
   std::mutex pause_mu_;                    // keeps what is sent in order
+  std::atomic<bool> picture_paused_{false};
   // Tells the server when either reason changed what it should do; `again`:
   // say it even if not (a new picture connection after a move).
   void UpdateAudioPaused(bool again);
@@ -171,6 +178,7 @@ class RemoteSession {
   int revision_ = 0;     // negotiated at the hello
   std::unique_ptr<ClipboardSync> clipboard_;  // outlives viewer_
   std::atomic<bool> stop_{false};
+  std::string lost_;  // why the session ended, if it was lost: the bye says so. thread_'s until it is joined
   std::thread thread_;
 };
 

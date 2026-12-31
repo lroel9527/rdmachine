@@ -77,6 +77,8 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
 @implementation RemoteView {
   NSTrackingArea* _tracking;
   double _scrollX, _scrollY;  // fractions of a line not sent yet
+  BOOL _pinching;             // a pinch that began in the picture is under way
+  double _pinch;              // what of it is not sent yet, in 1/RDA_MAGNIFY_ONE
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -169,6 +171,32 @@ void OnMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
   _scrollY -= ev.delta_y;
   if (e.phase == NSEventPhaseEnded || e.momentumPhase == NSEventPhaseEnded) _scrollX = _scrollY = 0;
   if (ev.delta_x == 0 && ev.delta_y == 0) return;
+  ev.modifiers = Modifiers(e.modifierFlags);
+  [self.owner send:ev];
+}
+
+// A pinch goes over as the trackpad gives it: how much the scale changes
+// with each event (what rounding leaves is carried over), and where in the
+// pinch it is. One that began in the picture goes on to its end.
+- (void)magnifyWithEvent:(NSEvent*)e {
+  rda_input_event ev = Event(RDA_INPUT_MAGNIFY);
+  switch (e.phase) {
+    case NSEventPhaseBegan: ev.code = RDA_GESTURE_BEGAN; break;
+    case NSEventPhaseChanged: ev.code = RDA_GESTURE_CHANGED; break;
+    case NSEventPhaseEnded: ev.code = RDA_GESTURE_ENDED; break;
+    case NSEventPhaseCancelled: ev.code = RDA_GESTURE_CANCELLED; break;
+    default: return;
+  }
+  const BOOL begins = ev.code == RDA_GESTURE_BEGAN;
+  if (!begins && !_pinching) return;
+  const NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  if (![self.owner streamPoint:p x:&ev.x y:&ev.y clamp:!begins]) return;
+  if (begins) _pinch = 0;
+  _pinching = begins || ev.code == RDA_GESTURE_CHANGED;
+  _pinch += e.magnification * RDA_MAGNIFY_ONE;
+  ev.delta_y = static_cast<int32_t>(std::trunc(_pinch));
+  _pinch -= ev.delta_y;
+  if (ev.code == RDA_GESTURE_CHANGED && ev.delta_y == 0) return;
   ev.modifiers = Modifiers(e.modifierFlags);
   [self.owner send:ev];
 }
@@ -295,6 +323,8 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   NSInteger _extraIndex;
   __weak RemoteWindowController* _parent;
   BOOL _extraLive;
+  BOOL _picturePaused;  // the server was told that this window cannot be seen
+  BOOL _screensOff;     // this Mac's screens sleep (the occlusion state does not always say so)
   // The client's input method (docs/ime.md), kept in the main window's
   // controller for all of the session's windows. Main thread.
   std::optional<rdm::ImeState> _imeState;  // the server's last word; none = it does not offer it
@@ -370,6 +400,9 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
                                          selector:@selector(updatePictureFilter)
                                              name:kUpscalerChanged
                                            object:nil];
+  NSNotificationCenter* workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+  [workspace addObserver:self selector:@selector(screensWentOff:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+  [workspace addObserver:self selector:@selector(screensCameOn:) name:NSWorkspaceScreensDidWakeNotification object:nil];
   _extraIndex = -1;
   _extras = [NSMutableArray array];
   _extraConnects = dispatch_group_create();
@@ -467,6 +500,56 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
 
 - (void)extraConnected {
   _extraLive = YES;
+  [self checkPictureSeen];
+}
+
+- (void)pauseExtra:(NSUInteger)index paused:(BOOL)paused {
+  if (_session) _session->SetExtraPicturePaused(index, paused);
+}
+
+// The server sends no picture while nobody can see it: the window is
+// minimized, on another desktop, wholly covered, or this Mac's screen is
+// locked or off (docs/protocol.md, "看不见时不发画面"). Going away counts
+// after a while only: a glance at something else (switching desktops back and
+// forth, Mission Control) comes back to a live picture. Coming back counts
+// at once.
+static constexpr NSTimeInterval kHiddenFor = 2;
+
+- (void)windowDidChangeOcclusionState:(NSNotification*)note {
+  [self checkPictureSeen];
+}
+
+- (void)screensWentOff:(NSNotification*)note {
+  _screensOff = YES;
+  [self checkPictureSeen];
+}
+
+- (void)screensCameOn:(NSNotification*)note {
+  _screensOff = NO;
+  [self checkPictureSeen];
+}
+
+- (void)checkPictureSeen {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(pausePicture) object:nil];
+  if (!_screensOff && (_window.occlusionState & NSWindowOcclusionStateVisible)) {
+    [self setPicturePaused:NO];
+  } else {
+    [self performSelector:@selector(pausePicture) withObject:nil afterDelay:kHiddenFor];
+  }
+}
+
+- (void)pausePicture {
+  [self setPicturePaused:YES];
+}
+
+- (void)setPicturePaused:(BOOL)paused {
+  if (paused == _picturePaused || (_extraIndex >= 0 ? !_extraLive : !_session)) return;
+  _picturePaused = paused;
+  if (_extraIndex >= 0) {
+    [_parent pauseExtra:static_cast<NSUInteger>(_extraIndex) paused:paused];
+  } else {
+    _session->SetPicturePaused(paused);
+  }
 }
 
 - (void)toggleFullScreenFromExtra {
@@ -903,6 +986,7 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
                                              name:kUseAllDisplaysChanged
                                            object:nil];
   [self startExtras];
+  [self checkPictureSeen];  // it may have connected again behind other windows
   _connectedAt = std::chrono::steady_clock::now();
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(renderStats) name:kStatsChanged object:nil];
   // Keys go through a local monitor rather than keyDown: it also sees
@@ -949,6 +1033,8 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
 // callback runs after it returns.
 - (void)endSession {
   [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(requestDesktop) object:nil];
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(pausePicture) object:nil];
+  _picturePaused = NO;  // (a new session starts unpaused)
   _desktopBuilt = NO;
   [NSDistributedNotificationCenter.defaultCenter removeObserver:self];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kSyncKeyboardLanguageChanged object:nil];
@@ -1915,6 +2001,11 @@ static std::map<std::string, std::pair<std::string, std::vector<uint8_t>>>& ImeI
 
 - (void)send:(const rda_input_event&)ev {
   if (gObserveOnly && !_releasing) return;  // observing: the server gets no input
+  // Someone points or types here: whatever macOS says of the window, it is seen.
+  if (_picturePaused && !_releasing) {
+    _screensOff = NO;
+    [self setPicturePaused:NO];
+  }
   if (ev.kind == RDA_INPUT_KEY_DOWN || ev.kind == RDA_INPUT_MOUSE_DOWN || ev.kind == RDA_INPUT_SCROLL) {
     // Only on a still screen (no picture for 150 ms): otherwise the next
     // picture may be one that was on its way anyway.

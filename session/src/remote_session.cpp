@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "rdmachine/audio_control.h"
+#include "rdmachine/picture_mode.h"
 #include "rdmachine/server_session.h"  // ExtraDisplaySecrets
 #include "rdmachine/session/viewer.h"
 
@@ -258,6 +259,20 @@ void RemoteSession::SetAudioPaused(bool paused) {
   UpdateAudioPaused(false);
 }
 
+void RemoteSession::SetPicturePaused(bool paused) {
+  if (picture_paused_.exchange(paused) == paused) return;
+  const std::string payload = EncodePictureControl({paused});
+  SendMessage(kPictureControlMessageType, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+}
+
+void RemoteSession::SetExtraPicturePaused(size_t i, bool paused) {
+  const std::string payload = EncodePictureControl({paused});
+  std::lock_guard lock(mu_);
+  if (i >= extras_.size() || !extras_[i]) return;
+  rda_viewer_send_message(extras_[i], kPictureControlMessageType, reinterpret_cast<const uint8_t*>(payload.data()),
+                          payload.size());
+}
+
 void RemoteSession::CheckOutputMuted() {
   int muted = -1;
   if (options_.output_muted) {
@@ -319,6 +334,7 @@ bool RemoteSession::FollowMove(const SessionReady& ready) {
   }
   // The new place knows nothing of a pause asked for before.
   if (session_.audio && sent_paused_) UpdateAudioPaused(true);
+  if (picture_paused_.exchange(false)) SetPicturePaused(true);
   if (options_.log) options_.log("session moved: new picture connection");
   if (options_.on_moved) options_.on_moved(ready);
   return true;
@@ -411,6 +427,9 @@ void RemoteSession::KeepAlive() {
       last_sent = now;
     }
   }
+  // For the bye, if it still gets through (Close): the server keeps the
+  // desktop for a client that lost it.
+  if (ended == "connection_lost" || ended == "media_lost") lost_ = ended;
   if (!ended.empty() && !stop_ && options_.on_ended) options_.on_ended(ended);
 }
 
@@ -495,7 +514,7 @@ void RemoteSession::Close() {
   Retire(v);
   if (v) rda_viewer_destroy(v);
   if (control_) {
-    control_->Close("user_closed");
+    control_->Close(lost_.empty() ? "user_closed" : lost_);  // (KeepAlive, which sets it, has ended)
     control_.reset();
   }
 }

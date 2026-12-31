@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 
+#include "fake_desktop.h"
 #include "rdmachine/control_server.h"
 #include "rdmachine/session/agent_host.h"
 #include "rdmachine/session/daemon.h"
@@ -19,6 +20,7 @@
 #include "rdmachine/session/remote_session.h"
 
 using namespace rdm;
+using namespace rdm::testing;
 using namespace std::chrono_literals;
 
 namespace {
@@ -119,6 +121,7 @@ class DaemonE2E : public ::testing::Test {
     mo.fps = 15;
     mo.login_window = login_window;
     mo.audio_source = RDA_AUDIO_SOURCE_TEST;  // a computed signal: no device
+    mo.virtual_desktop = BuildsInto(login_window ? login_desktops_ : user_desktops_);
     return mo;
   }
 
@@ -161,6 +164,8 @@ class DaemonE2E : public ::testing::Test {
   std::unique_ptr<ControlServer> server_;
   std::unique_ptr<MediaHost> login_media_, user_media_;
   std::unique_ptr<AgentHost> login_agent_, user_agent_;
+  std::shared_ptr<FakeDesktops> login_desktops_ = std::make_shared<FakeDesktops>();
+  std::shared_ptr<FakeDesktops> user_desktops_ = std::make_shared<FakeDesktops>();
   std::unique_ptr<RemoteSession> session_;
   Seen seen_;
 };
@@ -251,6 +256,41 @@ TEST_F(DaemonE2E, AServerThatComesBackKeepsTheSession) {
   EXPECT_EQ(seen_.Ended(), "");
   const int before = seen_.frames;
   EXPECT_TRUE(WaitFor([&] { return seen_.frames > before; }));
+}
+
+TEST_F(DaemonE2E, ADroppedClientFindsItsDesktopAgain) {
+  SetConsole(getuid(), "alice");
+  const DesktopSpec size{2880, 1800, 2.0};
+  std::string error;
+  ASSERT_TRUE(StartAndVanish(server_->port(), size, &error)) << error;
+  ASSERT_TRUE(WaitFor([&] { return user_media_->Status().desktop_kept; }));
+  auto o = Options("alice");
+  o.control.request.desktop = size;
+  ConnectResult r;
+  session_ = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(session_) << r.error << ": " << r.detail;
+  EXPECT_EQ(user_desktops_->Built(), 1);
+  EXPECT_EQ(user_desktops_->Removed(), 0);
+  session_->Close();
+  EXPECT_TRUE(WaitFor([&] { return user_desktops_->Removed() == 1; }));
+}
+
+TEST_F(DaemonE2E, AKeptDesktopGoesBeforeASessionStartsElsewhere) {
+  SetConsole(getuid(), "alice");
+  const DesktopSpec size{2880, 1800, 2.0};
+  std::string error;
+  ASSERT_TRUE(StartAndVanish(server_->port(), size, &error)) << error;
+  ASSERT_TRUE(WaitFor([&] { return user_media_->Status().desktop_kept; }));
+  SetConsole(0, "");  // meanwhile the Mac went to its login window
+  auto o = Options("alice");
+  o.control.request.desktop = size;
+  ConnectResult r;
+  session_ = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(session_) << r.error << ": " << r.detail;
+  EXPECT_TRUE(session_->session().login_window);
+  EXPECT_EQ(user_desktops_->Removed(), 1);
+  EXPECT_FALSE(user_media_->Status().desktop_kept);
+  EXPECT_EQ(login_desktops_->Built(), 1);
 }
 
 TEST_F(DaemonE2E, SoundGoesThroughTheDaemonAndFollowsTheMove) {

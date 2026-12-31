@@ -77,6 +77,7 @@ void Daemon::Stop() {
     std::lock_guard lock(mu_);
     agents.swap(agents_);
     session_agent_.reset();
+    kept_agent_.reset();
     Wipe(pending_login_.password);
   }
   cv_.notify_all();
@@ -268,7 +269,7 @@ bool Daemon::CheckPassword(const std::string& username, const std::string& passw
 std::optional<SessionGrant> Daemon::StartSession(const SessionRequest& request, const SessionSecrets& secrets,
                                                  const SessionOrigin& origin, std::string* error) {
   const ConsoleOwner console = Console();
-  std::shared_ptr<Agent> agent;
+  std::shared_ptr<Agent> agent, kept_agent;
   PendingLogin login;
   {
     std::lock_guard lock(mu_);
@@ -277,6 +278,7 @@ std::optional<SessionGrant> Daemon::StartSession(const SessionRequest& request, 
       return std::nullopt;
     }
     agent = ActiveAgentLocked(console);
+    kept_agent.swap(kept_agent_);
     // The password goes along only on the first start after the login: a
     // session that moves to the login window (the user logged out) must not
     // log them straight back in.
@@ -287,6 +289,12 @@ std::optional<SessionGrant> Daemon::StartSession(const SessionRequest& request, 
     }
     Wipe(pending_login_.password);
     pending_login_ = PendingLogin{};
+  }
+  // The session was cut off in another graphical session, which may keep its
+  // desktop: that one goes first, or the new session's displays would be put
+  // back as they were in the middle of it.
+  if (kept_agent && kept_agent != agent && !kept_agent->gone) {
+    if (!Request(kept_agent, {{"type", "release_desktop"}}, 5000)) Log("an agent did not give its desktop back");
   }
   if (!agent) {
     Wipe(login.password);
@@ -336,16 +344,19 @@ std::optional<SessionGrant> Daemon::StartSession(const SessionRequest& request, 
   return grant;
 }
 
-void Daemon::EndSession() {
+void Daemon::EndSession(SessionEnd how) {
   std::shared_ptr<Agent> agent;
   {
     std::lock_guard lock(mu_);
     agent.swap(session_agent_);
+    if (agent && !agent->gone && how == SessionEnd::kCutOff) kept_agent_ = agent;
   }
   if (!agent || agent->gone) return;
+  json m = {{"type", "end_session"}};
+  if (how == SessionEnd::kCutOff) m["keep_desktop"] = true;
   // Waits for the agent to let go of the media ports, so a session started
   // right after (a move) can bind them.
-  if (!Request(agent, {{"type", "end_session"}}, 5000)) Log("the agent did not confirm the end of the session");
+  if (!Request(agent, std::move(m), 5000)) Log("the agent did not confirm the end of the session");
 }
 
 SessionCheck Daemon::CheckSession(const SessionOrigin& origin) {

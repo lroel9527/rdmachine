@@ -87,6 +87,9 @@ class ServerRuntime {
 
   // Ends the running session (the client's connection drops).
   void Disconnect();
+  // Gives this computer its screen back when it still shows the desktop of a
+  // client that was cut off (MediaHostStatus::desktop_kept).
+  void ReleaseDesktop();
   MediaHostStatus Status() const;
 
  private:

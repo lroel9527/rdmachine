@@ -85,7 +85,8 @@ void AgentHost::Run() {
       was_in_session = in_session_;
       in_session_ = false;
     }
-    if (was_in_session) media_.EndSession();
+    // The client lost it with the daemon and connects again once that is back.
+    if (was_in_session) media_.EndSession(SessionEnd::kCutOff);
     if (!stop_) {
       Log("lost the rdmachine daemon; connecting again");
       for (int i = 0; i < 10 && !stop_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -147,7 +148,7 @@ void AgentHost::Handle(AgentChannel& channel, const json& m) {
     }
     if (stale) {
       Log("ending a session the daemon no longer uses");
-      media_.EndSession();
+      media_.EndSession(SessionEnd::kCutOff);  // its desktop goes on to the one starting now
     }
     std::string error;
     auto grant = media_.StartSession(*request, *secrets, origin, &error);
@@ -173,8 +174,15 @@ void AgentHost::Handle(AgentChannel& channel, const json& m) {
       running = in_session_;
       in_session_ = false;
     }
-    if (running) media_.EndSession();
+    if (running) {
+      media_.EndSession(m.value("keep_desktop", false) ? SessionEnd::kCutOff : SessionEnd::kFinished);
+    }
     channel.Send({{"type", "session_ended"}, {"reply_to", id}});
+    return;
+  }
+  if (type == "release_desktop") {
+    media_.ReleaseDesktop();
+    channel.Send({{"type", "desktop_released"}, {"reply_to", id}});
     return;
   }
 }

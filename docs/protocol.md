@@ -146,11 +146,24 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 ### bye（双向）
 
-`{"type":"bye","reason":"<原因>"}`，发完关闭。原因：`user_closed`（用户主动断开）、`server_shutdown`、`session_replaced`（另一个客户端登录后接管了会话，见下文“接管”）、`idle_timeout`、`console_changed`（被控 Mac 上换了另一个人登录，见“会话迁移”）、`server_disconnected`（被控端菜单里点了“断开当前连接”，客户端不自动重连）。服务端停止时先发 `bye`（`server_shutdown`）再关连接，客户端据此自动重连。
+`{"type":"bye","reason":"<原因>"}`，发完关闭。原因：`user_closed`（用户主动断开）、`server_shutdown`、`session_replaced`（另一个客户端登录后接管了会话，见下文“接管”）、`idle_timeout`、`console_changed`（被控 Mac 上换了另一个人登录，见“会话迁移”）、`server_disconnected`（被控端菜单里点了“断开当前连接”，客户端不自动重连）；客户端自己发现连接断了时是 `connection_lost` 或 `media_lost`（7.4.0；网络恢复得快，这条 `bye` 还能送到，见“断线后接着用”）。服务端停止时先发 `bye`（`server_shutdown`）再关连接，客户端据此自动重连。
 
 ### 接管
 
-会话进行中又有一个客户端登录并发 `session_request`：服务端给旧连接发 `bye`（`session_replaced`）并关闭，等它的会话结束（最多 5 秒），再为新连接开始会话；新连接不会收到 `busy`。自用场景下，这多半是同一个人换了一台电脑连。
+会话进行中又有一个客户端登录并发 `session_request`：服务端给旧连接发 `bye`（`session_replaced`）并关闭，等它的会话结束（最多 5 秒），再为新连接开始会话；新连接不会收到 `busy`。自用场景下，这多半是同一个人换了一台电脑连。旧会话的桌面留给新连接用（见“断线后接着用”）。
+
+### 断线后接着用
+
+7.4.0。网络断 10 秒以上，会话就结束了，客户端随后自动重连。以前虚拟屏跟着会话拆掉、重连时再建，窗口被系统挪到真实显示器上再挪回来，位置和大小都可能变。现在服务端把断线会话的桌面留 2 分钟（`MediaHostOptions::keep_desktop`），客户端回来就用原来那块，窗口都在原处。
+
+- **怎么算断线**（`SessionEnd::kCutOff`）：控制连接没有 `bye` 就没了；15 秒没有消息（`idle_timeout`）；被新连接接管；客户端的 `bye` 是 `connection_lost` 或 `media_lost`。用户关窗口（`user_closed`）、被控端点了断开、会话迁移、出错都算结束，桌面马上拆。7.3 及更早的客户端断线后也说 `user_closed`：网络在 15 秒之内恢复、这条 `bye` 送到了，桌面就留不住；断得更久没有影响。
+- **回来时**：桌面还是主显示器、尺寸和请求的一样就直接用；尺寸不同就原地改；改不了或者已经不是主显示器，就拆掉重建。这次请求没有 `desktop` 时先拆掉。画面从头发一遍（新的会话、新的密钥），这一点和以前一样。
+- **没回来**：2 分钟后拆掉，真实显示器恢复原样。等待期间显示器不休眠。被控端菜单里可以提前恢复（“不等了，恢复这台 Mac 的屏幕”）。
+- **扩展桌面**的其他显示器不留，回来时重建，上面的窗口会挪到主桌面。
+- **装成服务时**：守护进程在 `end_session` 里带 `keep_desktop: true`，桌面留在那个 agent 里；下一次会话要在另一个 agent 上开始（比如这期间退出了登录）时，先发 `release_desktop`，等它拆完再开始。
+- **客户端**自动重连的时间也是 2 分钟（`kReconnectFor`，以前 1 分钟）。
+
+实现：`session/src/kept_desktop.cpp`（`KeptDesktop`）、`MediaHost::StartSession` / `EndSession`、`core/src/server_session.cpp`。测试：`session/tests/test_kept_desktop.cpp`、`core/tests/test_control.cpp`、`test_server_session.cpp`、`session/tests/test_media_e2e.cpp` 和 `test_daemon_e2e.cpp`（`ADroppedClientFindsItsDesktopAgain` 等）。
 
 ### session_moving（服务端 → 客户端）
 
@@ -171,7 +184,7 @@ rdmachine 的客户端和服务端之间有两条连接：
 - **建屏**（macOS，`CGVirtualDisplay`）：一块名为“RDMachine Desktop”的虚拟显示器，只有一个模式，就是请求的点数和像素数；它成为主显示器（rdaccel 的 0 号屏），真实显示器全部镜像它，所以所有窗口都在这块屏上，被控端屏幕上看到的是同一个桌面。没有显示器的 Mac 上它就是唯一的屏。
 - **会话开始时**：`session_request.desktop`。建好后 `session_ready.desktop` 回实际规格，画面流的尺寸就是它的像素数。
 - **窗口变化时**：客户端发 rdaccel 应用消息，类型 `0x10003`（`RDA_MSG_USER_FIRST + 3`，`kDesktopRequestMessageType`），客户端到服务端，内容是 JSON `{"width":2048,"height":1536,"scale":2}`。服务端停采集、原地改虚拟屏的模式（显示器不变）、重新开始采集，客户端收到新尺寸的画面流（rdaccel 的 `on_stream_info`）；没有单独的应答。连续几条只处理最新的一条；取整后和现在一样的不处理；会话开始时没建桌面的，这条消息忽略。Mac 客户端在拖动结束、进出全屏、窗口换到缩放不同的屏幕之后 0.25 秒发送，拖动过程中不发。
-- **结束时**：会话结束（包括服务端进程退出或崩溃：虚拟屏随进程消失）后，真实显示器取消镜像，回到原来的位置和分辨率。
+- **结束时**：会话结束（包括服务端进程退出或崩溃：虚拟屏随进程消失）后，真实显示器取消镜像，回到原来的位置和分辨率。断线的会话除外：桌面先留 2 分钟（见“断线后接着用”）。
 - **建不了时**：系统没有 `CGVirtualDisplay`、创建失败：服务端照常开始会话，共享 `display_index` 指的那块真实显示器，`session_ready` 里没有 `desktop`，客户端按比例缩放显示（窗口保持服务端屏幕的宽高比）。不回错误。
 - **键鼠**：坐标仍然是画面流里的像素。rdaccel 的注入器每次换算时读显示器当前的模式，桌面改过大小之后不用重建。
 - **缩放模式的客户端屏幕**（MacBook Air 等默认“看起来像 1470 × 956”、面板却不是它的 2 倍）：客户端按窗口的后备像素（点数 × 2）请求，画面和窗口的后备存储一个像素对一个像素，再由 macOS 把整屏缩到面板上，和本机任何窗口的显示方式一样。按面板的物理像素请求反而更糊：画面要先放大到后备存储、再被系统缩小，经过两次重采样。窗口模式下应用绕不开系统的这次缩放。
@@ -205,6 +218,18 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 实现：`core/include/rdmachine/picture_mode.h`（消息）；服务端在 `MediaHost`（`StartSession`、`OnMessage`）；Mac 客户端在 `client/app_delegate.mm`（`toggleTextMode:`）和 `client/remote_window.mm`（`sendPictureMode`）。测试：`core/tests/test_picture_mode.cpp`、`test_messages.cpp`、`session/tests/test_media_e2e.cpp`（`TextModeIsAskedForAtTheStartAndChangedWhileRunning`）。
 
+## 看不见时不发画面
+
+7.4.0。客户端的窗口谁也看不见时，服务端不编码也不发画面；声音、剪贴板、文件和统计照旧。
+
+- **消息**：rdaccel 应用消息，类型 `0x10016`（`RDA_MSG_USER_FIRST + 0x16`，`kPictureControlMessageType`），客户端到服务端，JSON `{"paused":true}`。服务端调用 `rda_host_set_picture_paused`。没有应答；不认识的字段忽略，看不懂就当作没有暂停。会话开始时是没有暂停；会话迁移后客户端再说一次。旧服务端忽略这条消息（照发），旧客户端不发。
+- **说的是哪块画面**：收到它的那条画面连接。扩展桌面的每块显示器有自己的窗口，各停各的。
+- **Mac 客户端怎么判断**：macOS 的窗口遮挡状态（`NSWindow.occlusionState`：最小化、在别的桌面、被完全盖住、本机锁屏），加上本机屏幕睡眠的通知。看不见满 2 秒才说（来回切桌面、看一眼调度中心不受影响），看得见时马上说；在窗口里动了鼠标或键盘，也当作看得见。
+- **恢复时**：采集一直开着，最新的一帧留在服务端；恢复后 25 毫秒内发出这期间变了的部分。看到新画面要一个来回加上发送的时间，这之前是离开时的样子。
+- 服务端日志：`picture paused (the client's window is hidden)`、`picture resumed after N s`。
+
+实现：`core/include/rdmachine/picture_mode.h`（消息）；服务端在 `MediaHost::OnMessage`、`OnExtraMessage`；客户端在 `RemoteSession::SetPicturePaused` 和 `client/remote_window.mm`（`checkPictureSeen`）。测试：`core/tests/test_picture_mode.cpp`、`client/tests/test_window_input.mm`、`session/tests/test_media_e2e.cpp`（`NothingIsSentWhileTheClientsWindowIsHidden`），rdaccel 的 `PublicApi.NothingIsSentWhileNobodySeesThePicture`。
+
 ## 声音
 
 修订 3（5.0.0），设计和取舍见[声音](audio.md)。被控 Mac 的系统声音（Process Tap）用 Opus 编码，走 rdaccel 的数据报（不重传、排在画面前、加密），只有 UDP 上有；TCP 上没有声音。
@@ -234,7 +259,8 @@ agent 负责画面：rdaccel 的采集、编码、注入和虚拟屏，画面的
 | 守护进程 → agent | `welcome` | 服务端名、指纹、端口（给菜单栏显示） |
 | 守护进程 → agent | `start_session` | `id`、`request`（同 `session_request`）、`secrets`（密钥和令牌）、`origin`、可选 `login`（账号密码，见下文） |
 | agent → 守护进程 | `session_started` / `session_failed` | `reply_to`；`grant`（同 `session_ready`，不含密钥）或 `error` |
-| 守护进程 → agent | `end_session` | `id`；agent 停掉画面、放开端口后回 `session_ended` |
+| 守护进程 → agent | `end_session` | `id`、可选 `keep_desktop`（断线：桌面先留着）；agent 停掉画面、放开端口后回 `session_ended` |
+| 守护进程 → agent | `release_desktop` | `id`；agent 拆掉留着的桌面后回 `desktop_released` |
 | agent → 守护进程 | `disconnect` / `settings` | 菜单里的“断开当前连接”；端口改了（守护进程换端口重新监听）。只接受当前控制台用户的 agent |
 
 **登录规则**：有人登录时只接受那个用户的密码（`not_console_user`）；在登录窗口时接受这台 Mac 上任何账号的密码。守护进程找不到该接手的 agent 时（登录窗口或用户会话的 agent 还没起来）`session_request` 回 `error`（`unavailable`）。

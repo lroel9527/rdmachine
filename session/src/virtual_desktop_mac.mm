@@ -189,6 +189,13 @@ class MacVirtualDesktop final : public VirtualDesktop {
 
   DesktopSpec spec() const override { return spec_; }
 
+  bool Intact() const override {
+    @autoreleasepool {
+      if (!display_ || !CGDisplayIsOnline(display_.displayID)) return false;
+      return extra_ ? SizeIs(display_.displayID, spec_) : IsTheDesktop(display_.displayID, spec_);
+    }
+  }
+
   bool Resize(const DesktopSpec& d, std::string* error) override {
     @autoreleasepool {
       if (d == spec_) return true;

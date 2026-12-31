@@ -91,6 +91,11 @@ rda_status BindMediaUdp(const std::string& local_ip, uint16_t port, rda_transpor
 
 std::string Millis();  // the ime debug log's time, below
 
+int64_t SteadyMillis() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 InputSourceState FromRda(const rda_input_source_info& i) {
   return InputSourceState{i.id, i.name, i.language, i.input_method != 0, i.ascii_capable != 0};
 }
@@ -116,7 +121,8 @@ bool TurnOffInputSourceIndicator() {
 
 }  // namespace
 
-MediaHost::MediaHost(MediaHostOptions options) : options_(std::move(options)) {
+MediaHost::MediaHost(MediaHostOptions options)
+    : options_(std::move(options)), kept_([this](const std::string& line) { Log(line); }) {
   if (options_.input_icon_badge) ime_icons_ = std::make_unique<InputIconCache>(InputIconCacheDir());
   if (options_.ime) {
     ImeBridge::Events ev;
@@ -161,7 +167,8 @@ MediaHost::MediaHost(MediaHostOptions options) : options_(std::move(options)) {
 
 MediaHost::~MediaHost() {
   if (options_.ime) options_.ime->SetEvents({});  // returns once no event runs any more
-  EndSession();
+  EndSession(SessionEnd::kFinished);
+  ReleaseDesktop();
 }
 
 void MediaHost::Log(const std::string& line) {
@@ -217,6 +224,7 @@ MediaHostStatus MediaHost::Status() {
     return snapshot_;
   }
   MediaHostStatus s = status_;
+  s.desktop_kept = !host_ && kept_.holding();
   if (host_) {
     s.media_connected = media_connected_;
     s.text_mode = text_mode_;
@@ -307,6 +315,18 @@ void MediaHost::OnMessage(void* user, uint32_t type, const uint8_t* payload, siz
         if (self->text_mode_.exchange(mode->text_mode) != mode->text_mode) {
           self->Log(mode->text_mode ? "text mode on (asked by the client)" : "text mode off (asked by the client)");
         }
+      }
+    }
+  }
+  if (type == kPictureControlMessageType) {
+    // Nobody can see it over there: nothing is sent until somebody can.
+    if (auto c = DecodePictureControl(std::string(reinterpret_cast<const char*>(payload), n))) {
+      if (rda_host* h = self->mode_host_.load()) {
+        rda_host_set_picture_paused(h, c->paused ? 1 : 0);
+        const int64_t now = SteadyMillis();
+        const int64_t since = self->picture_paused_ms_.exchange(c->paused ? now : 0);
+        if (c->paused && !since) self->Log("picture paused (the client's window is hidden)");
+        if (!c->paused && since) self->Log("picture resumed after " + std::to_string((now - since + 500) / 1000) + " s");
       }
     }
   }
@@ -920,19 +940,27 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
     Wipe(pending_login_.password);
     pending_login_ = PendingLogin{};
   }
+  std::lock_guard life(life_mu_);
   std::lock_guard lock(mu_);
   if (host_) {
     Wipe(login.password);
     *error = "busy";
     return std::nullopt;
   }
+  // What a session that was cut off left for the client. Not used below: it
+  // goes, before a desktop is built or the display shared as it is.
+  KeptDesktop::Held kept = kept_.Take();
 
   // The desktop the client asked for. It becomes the main display, which is
   // rdaccel's display 0, so everything below finds it there.
   int32_t display_index = request.display_index;
   std::unique_ptr<VirtualDesktop> desktop;
-  if (request.desktop) {
-    const std::optional<DesktopSpec> planned = PlanDesktop(*request.desktop);
+  const std::optional<DesktopSpec> planned = request.desktop ? PlanDesktop(*request.desktop) : std::nullopt;
+  if (planned && options_.virtual_desktop) desktop = kept_.Reuse(std::move(kept.desktop), *planned);
+  kept.desktop.reset();
+  if (desktop) {
+    display_index = 0;
+  } else if (request.desktop) {
     if (!options_.virtual_desktop) {
       Log("desktop " + FormatDesktopSpec(*request.desktop) + " asked for, but this server cannot build one; " +
           "sharing the display as it is");
@@ -1182,6 +1210,7 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
       Log("the client's input method: RDMachine Input is not enabled in System Settings");
     }
   }
+  picture_paused_ms_ = 0;
   mode_host_ = host;
   status_ = MediaHostStatus{};
   status_.running = true;
@@ -1260,8 +1289,8 @@ void MediaHost::LogInput() {
     std::lock_guard in(inject_mu_);
     if (input_events_ == input_logged_) return;
     std::string kinds;
-    const char* names[] = {"", "move", "down", "up", "scroll", "key-down", "key-up", "text"};
-    for (int k = 1; k < 8; ++k) {
+    const char* names[] = {"", "move", "down", "up", "scroll", "key-down", "key-up", "text", "pinch"};
+    for (int k = 1; k < 9; ++k) {
       if (input_kinds_ & (1u << k)) kinds += std::string(kinds.empty() ? "" : ",") + names[k];
     }
     line = "input from the client: " + std::to_string(input_events_) + " events (" + kinds + "), " +
@@ -1491,6 +1520,18 @@ void MediaHost::OnExtraState(void* user, rda_state state, rda_status reason) {
   }
 }
 
+void MediaHost::OnExtraMessage(void* user, uint32_t type, const uint8_t* payload, size_t n) {
+  // Its window over there, which may be hidden while the main one is not.
+  // (host: set before this display's viewer can have connected.)
+  auto* x = static_cast<Extra*>(user);
+  if (type != kPictureControlMessageType || !x->host) return;
+  if (auto c = DecodePictureControl(std::string(reinterpret_cast<const char*>(payload), n))) {
+    rda_host_set_picture_paused(x->host, c->paused ? 1 : 0);
+    x->self->Log("extra display " + std::to_string(x->index + 2) + ": picture " +
+                 (c->paused ? "paused (its window is hidden)" : "resumed"));
+  }
+}
+
 void MediaHost::OnExtraError(void* user, rda_status status, const char* message) {
   auto* x = static_cast<Extra*>(user);
   const std::string what = message ? message : "";
@@ -1598,6 +1639,7 @@ void MediaHost::StartExtraHosts(const SessionRequest& request, const SessionSecr
     cfg.on_input = &MediaHost::OnExtraInput;
     cfg.on_state = &MediaHost::OnExtraState;
     cfg.on_error = &MediaHost::OnExtraError;
+    cfg.on_message = &MediaHost::OnExtraMessage;
     tokens_.Add(own.auth_token, Clock::now());
     if (rda_host_create(transport, &cfg, &x->host) != RDA_OK) {  // takes the transport
       Log(name + ": rdaccel host failed: " + rda_last_error());
@@ -1622,7 +1664,19 @@ void MediaHost::StartExtraHosts(const SessionRequest& request, const SessionSecr
   extras_ = std::move(started);  // the others' displays go now
 }
 
-void MediaHost::EndSession() {
+void MediaHost::ReleaseDesktop() {
+  std::lock_guard life(life_mu_);
+  kept_.Remove();
+}
+
+void MediaHost::ExpireDesktop() {
+  if (!kept_.holding()) return;
+  Log("the user at this computer takes the screen back");
+  kept_.Expire();
+}
+
+void MediaHost::EndSession(SessionEnd how) {
+  std::lock_guard life(life_mu_);
   // Not under mu_: the stats and desktop threads take mu_ for their work.
   StopTypeLogin();  // it injects through injector_, destroyed below
   LogInput();
@@ -1633,6 +1687,7 @@ void MediaHost::EndSession() {
   rda_host* host;
   rda_injector* injector;
   std::unique_ptr<VirtualDesktop> desktop;
+  std::unique_ptr<DisplayAwake> awake;
   std::vector<std::unique_ptr<Extra>> extras;
   {
     std::lock_guard lock(mu_);
@@ -1666,7 +1721,7 @@ void MediaHost::EndSession() {
     }
     clipboard_.reset();  // no on_message after rda_host_destroy
     desktop = std::move(desktop_);
-    awake_.reset();
+    awake = std::move(awake_);
   }
   if (injector) rda_injector_destroy(injector);
   for (auto& x : extras) {
@@ -1678,8 +1733,13 @@ void MediaHost::EndSession() {
     Log("extra displays removed");
   }
   // Last, with nothing capturing or pointing at it any more: the real
-  // displays are as they were before the session.
-  if (desktop) {
+  // displays are as they were before the session. After a drop the desktop
+  // waits for the client, with every window where it is.
+  if (desktop && how == SessionEnd::kCutOff && options_.keep_desktop.count() > 0) {
+    Log("the client was cut off: its desktop stays for " +
+        std::to_string(std::chrono::duration_cast<std::chrono::seconds>(options_.keep_desktop).count()) + " s");
+    kept_.Keep({std::move(desktop), std::move(awake)}, options_.keep_desktop);
+  } else if (desktop) {
     desktop.reset();
     Log("desktop removed");
   }

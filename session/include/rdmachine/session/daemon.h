@@ -75,7 +75,7 @@ class Daemon : public ServerDelegate {
   bool CheckPassword(const std::string& username, const std::string& password, std::string* error) override;
   std::optional<SessionGrant> StartSession(const SessionRequest& request, const SessionSecrets& secrets,
                                            const SessionOrigin& origin, std::string* error) override;
-  void EndSession() override;
+  void EndSession(SessionEnd how) override;
   SessionCheck CheckSession(const SessionOrigin& origin) override;
 
   // For status and tests.
@@ -117,6 +117,7 @@ class Daemon : public ServerDelegate {
   std::map<int64_t, nlohmann::json> replies_;  // request id -> reply
   std::set<int64_t> waiting_;                  // requests still waited for; other replies are dropped
   std::shared_ptr<Agent> session_agent_;       // where the running session is
+  std::shared_ptr<Agent> kept_agent_;          // where the last one was, if it was cut off: it may keep its desktop
   // The session's server was stopped on purpose (see CheckSession).
   struct Stopped {
     bool active = false;

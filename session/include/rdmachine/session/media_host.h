@@ -23,6 +23,7 @@
 #include "rdmachine/session/client_input_icon.h"
 #include "rdmachine/session/ime_key_judge.h"
 #include "rdmachine/session/ime_state_tracker.h"
+#include "rdmachine/session/kept_desktop.h"
 #include "rdmachine/session/login_screen.h"
 #include "rdmachine/session/virtual_desktop.h"
 
@@ -53,6 +54,9 @@ struct MediaHostOptions {
   // Extra displays of an extended desktop (request.extra_desktops); each is
   // served on a port of its own: udp_port + 2 + i. Empty: none are built.
   ExtraDesktopFactory extra_desktop;
+  // How long the desktop of a session that was cut off stays for the client
+  // to come back to (docs/decisions.md, "断线后接着用"). 0: it goes at once.
+  std::chrono::milliseconds keep_desktop = std::chrono::minutes(2);
   // The server runs in the login window session (docs/decisions.md, "登录
   // 窗口和锁屏"): any account on this computer may log in with its password
   // (there is no logged-in user to match), and sessions say so to the
@@ -95,6 +99,7 @@ struct MediaHostStatus {
   std::chrono::steady_clock::time_point started{};
   int32_t width = 0, height = 0;  // the shared display, pixels
   std::optional<DesktopSpec> desktop;  // the virtual desktop built for the client, if any
+  bool desktop_kept = false;  // no session, but the last one was cut off and its desktop waits for the client
   std::string encoder;            // empty before the first frame
   // Keyboard input source sync (docs/protocol.md, "键盘语言同步"): what the
   // client last reported, and what this computer selected for it (empty:
@@ -128,7 +133,13 @@ class MediaHost : public ServerDelegate {
   bool CheckPassword(const std::string& username, const std::string& password, std::string* error) override;
   std::optional<SessionGrant> StartSession(const SessionRequest& request, const SessionSecrets& secrets,
                                            const SessionOrigin& origin, std::string* error) override;
-  void EndSession() override;
+  void EndSession(SessionEnd how) override;
+  // Removes the desktop kept for a client that was cut off, if there is one:
+  // the next session runs elsewhere. Returns once it is gone.
+  void ReleaseDesktop();
+  // The same in the background: someone at this computer wants the screen
+  // back. From any thread.
+  void ExpireDesktop();
 
   // The password the next session's login was made with, when someone else
   // checked it (the daemon): typed into the login window or lock screen as
@@ -159,6 +170,7 @@ class MediaHost : public ServerDelegate {
   static void OnExtraInput(void* user, const rda_input_event* ev);
   static void OnExtraState(void* user, rda_state state, rda_status reason);
   static void OnExtraError(void* user, rda_status status, const char* message);
+  static void OnExtraMessage(void* user, uint32_t type, const uint8_t* payload, size_t n);
   // Builds the extra displays asked for, next to the main desktop (mu_ held).
   void BuildExtraDesktops(const SessionRequest& request);
   // Starts their hosts once the main one runs (mu_ held); those that cannot
@@ -223,6 +235,11 @@ class MediaHost : public ServerDelegate {
 
   const MediaHostOptions options_;
   OneTimeTokens tokens_;
+  // One session starts or ends at a time: both take seconds, and the end of
+  // one removes or keeps the desktop after host_ is gone already. Taken
+  // before mu_.
+  std::mutex life_mu_;
+  KeptDesktop kept_;  // used under life_mu_ (but for holding())
   std::mutex mu_;  // guards host_ and injector_ changes
   rda_host* host_ = nullptr;
   rda_injector* injector_ = nullptr;  // null for view-only sessions
@@ -234,6 +251,9 @@ class MediaHost : public ServerDelegate {
   std::atomic<rda_host*> mode_host_{nullptr};
   std::atomic<bool> text_mode_{false};
   std::atomic<bool> audio_{false};  // the running session has sound
+  // Since when the client's window is hidden and no picture goes to it, for
+  // the log (transport thread; 0: it is seen).
+  std::atomic<int64_t> picture_paused_ms_{0};
   std::string last_audio_state_;    // StatsLoop's thread only
   MediaHostStatus status_;  // guarded by mu_; stats filled in by Status()
   // What Status() last returned, for a caller that would otherwise wait.

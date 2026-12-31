@@ -25,6 +25,10 @@ class VirtualDesktop {
   // display meanwhile. On failure the desktop stays as it was if possible;
   // spec() says what it is.
   virtual bool Resize(const DesktopSpec& planned, std::string* error) = 0;
+  // Whether it still is what it was built as: there, at spec()'s size, and
+  // (the main one) the computer's main display. Asked before a desktop that
+  // was kept without a session is used again (KeptDesktop).
+  virtual bool Intact() const { return true; }
   // Where it is on the desktop: its top-left corner in points (the main
   // desktop is at 0, 0). False when not known.
   virtual bool Origin(int32_t* x, int32_t* y) const {

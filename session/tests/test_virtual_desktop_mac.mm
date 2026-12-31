@@ -97,6 +97,7 @@ void BuildResizeRestore() {
     ASSERT_TRUE(FirstDisplay(&w, &h));
     EXPECT_EQ(w, 2880);
     EXPECT_EQ(h, 1800);
+    EXPECT_TRUE(desktop->Intact());
 
     // Another size, in place: the same display.
     ASSERT_TRUE(desktop->Resize(DesktopSpec{2048, 1536, 2.0}, &error)) << error;
@@ -115,6 +116,8 @@ void BuildResizeRestore() {
     EXPECT_EQ(m.points_wide, 1600u);
     EXPECT_EQ(m.pixels_wide, 1600u);
     EXPECT_EQ(desktop->spec(), (DesktopSpec{1600, 1000, 1.0}));
+    // What a client that was cut off comes back to (KeptDesktop).
+    EXPECT_TRUE(desktop->Intact());
   }
   // Gone, and everything as before. (Sizes from the bounds: they are always known.)
   bool restored = false;

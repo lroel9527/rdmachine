@@ -189,6 +189,11 @@ void ServerRuntime::Disconnect() {
   Log("disconnected by the user at this computer");
 }
 
+void ServerRuntime::ReleaseDesktop() {
+  std::lock_guard lock(mu_);
+  if (media_) media_->ExpireDesktop();
+}
+
 MediaHostStatus ServerRuntime::Status() const {
   std::lock_guard lock(mu_);
   return media_ ? media_->Status() : MediaHostStatus{};

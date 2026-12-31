@@ -330,6 +330,48 @@ TEST_F(ServerSessionTest, AnEndedSessionStopsWhenTheConnectionCloses) {
 }
 
 
+TEST_F(ServerSessionTest, OnlyALostConnectionIsCutOff) {
+  // Closed by the user, moved, ended by the delegate or by an error: done.
+  {
+    auto s = Make();
+    StartSession(s);
+    s.Handle(Bye{"user_closed"});
+    EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kFinished);
+  }
+  {
+    auto s = Make();
+    StartSession(s);
+    delegate_.check = {SessionCheck::Action::kMove, "user_logged_in"};
+    s.Tick();
+    s.Tick();
+    EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kFinished);
+  }
+  {
+    auto s = Make();
+    StartSession(s);
+    delegate_.check = {SessionCheck::Action::kEnd, "console_changed"};
+    s.Tick();
+  }
+  EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kFinished);
+  delegate_.check = {};
+  // The client lost it, and says so once it gets through again.
+  for (const char* reason : {"connection_lost", "media_lost"}) {
+    auto s = Make();
+    StartSession(s);
+    s.Handle(Bye{reason});
+    EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kCutOff) << reason;
+    delegate_.last_end.reset();
+  }
+  // The connection went without a word.
+  {
+    auto s = Make();
+    StartSession(s);
+    s.CutOff();
+    EXPECT_FALSE(delegate_.LastEnd());
+  }
+  EXPECT_EQ(delegate_.LastEnd(), SessionEnd::kCutOff);
+}
+
 TEST_F(ServerSessionTest, SoundOnlyFromRevision3) {
   // A revision 2 client cannot ask for sound; whatever its request says, the
   // session has none, and its session_ready says nothing about it.

@@ -16,6 +16,7 @@
 #include <memory>
 
 #include "fake_clipboard.h"
+#include "fake_desktop.h"
 #include "rdmachine/control_server.h"
 #include "rdmachine/desktop.h"
 #include "rdmachine/audio_control.h"
@@ -26,6 +27,7 @@
 #include "rdmachine/session/viewer.h"
 
 using namespace rdm;
+using namespace rdm::testing;
 using namespace std::chrono_literals;
 
 namespace {
@@ -136,52 +138,10 @@ class MediaE2E : public ::testing::Test {
   std::unique_ptr<ControlServer> server_;
 };
 
-// A desktop that only records what was asked of it: the real display stays
-// as it is, so the picture keeps its size (the real one: test_virtual_desktop_mac.mm).
-struct FakeDesktops {
-  std::mutex mu;
-  bool fail = false;
-  int built = 0, removed = 0;
-  std::vector<DesktopSpec> sizes;  // built at, then each Resize()
-
-  int Built() { std::lock_guard l(mu); return built; }
-  int Removed() { std::lock_guard l(mu); return removed; }
-  std::vector<DesktopSpec> Sizes() { std::lock_guard l(mu); return sizes; }
-};
-
-class FakeDesktop : public VirtualDesktop {
- public:
-  FakeDesktop(std::shared_ptr<FakeDesktops> all, const DesktopSpec& d) : all_(std::move(all)), spec_(d) {}
-  ~FakeDesktop() override {
-    std::lock_guard l(all_->mu);
-    ++all_->removed;
-  }
-  DesktopSpec spec() const override { return spec_; }
-  bool Resize(const DesktopSpec& d, std::string*) override {
-    std::lock_guard l(all_->mu);
-    all_->sizes.push_back(d);
-    spec_ = d;
-    return true;
-  }
-
- private:
-  std::shared_ptr<FakeDesktops> all_;
-  DesktopSpec spec_;
-};
-
 class MediaE2EDesktop : public MediaE2E {
  protected:
   void Configure(MediaHostOptions& mo) override {
-    mo.virtual_desktop = [all = desktops_](const DesktopSpec& d, std::string* error) -> std::unique_ptr<VirtualDesktop> {
-      std::lock_guard l(all->mu);
-      if (all->fail) {
-        *error = "no virtual display today";
-        return nullptr;
-      }
-      ++all->built;
-      all->sizes.push_back(d);
-      return std::make_unique<FakeDesktop>(all, d);
-    };
+    mo.virtual_desktop = BuildsInto(desktops_);
   }
 
   static void Ask(RemoteSession& s, const DesktopSpec& d) {
@@ -265,6 +225,57 @@ TEST_F(MediaE2EDesktop, BuildsTheDesktopTheClientAsksFor) {
   EXPECT_TRUE(WaitFor([&] { return !media_->session_running(); }));
   EXPECT_EQ(desktops_->Removed(), 1);
   EXPECT_FALSE(media_->Status().desktop);
+}
+
+TEST_F(MediaE2EDesktop, ADroppedClientFindsItsDesktopAgain) {
+  const DesktopSpec size{2880, 1800, 2.0};
+  std::string error;
+  ASSERT_TRUE(StartAndVanish(server_->port(), size, &error)) << error;
+  ASSERT_TRUE(WaitFor([&] { return media_->Status().desktop_kept; }));
+  EXPECT_FALSE(media_->session_running());
+  EXPECT_EQ(desktops_->Removed(), 0);
+
+  // Back at the same size: the same desktop, untouched, and a picture of it.
+  Frames frames;
+  auto o = Options(&frames);
+  o.control.request.desktop = size;
+  ConnectResult r;
+  auto s = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  EXPECT_EQ(s->session().desktop, size);
+  EXPECT_FALSE(media_->Status().desktop_kept);
+  EXPECT_TRUE(WaitFor([&] { return frames.count > 0; }));
+  EXPECT_EQ(desktops_->Built(), 1);
+  EXPECT_EQ(desktops_->Sizes().size(), 1u);
+
+  // Another window takes over, of another size: still that desktop.
+  Frames frames2;
+  o = Options(&frames2);
+  o.control.request.desktop = DesktopSpec{2048, 1536, 2.0};
+  auto s2 = RemoteSession::Start(std::move(o), &r);
+  ASSERT_TRUE(s2) << r.error << ": " << r.detail;
+  EXPECT_EQ(desktops_->Built(), 1);
+  EXPECT_EQ(desktops_->Sizes().back(), (DesktopSpec{2048, 1536, 2.0}));
+  EXPECT_EQ(desktops_->Removed(), 0);
+  EXPECT_TRUE(WaitFor([&] { return frames2.count > 0; }));
+
+  // Closed by its user: it goes at once.
+  s2->Close();
+  EXPECT_TRUE(WaitFor([&] { return !media_->session_running(); }));
+  EXPECT_TRUE(WaitFor([&] { return desktops_->Removed() == 1; }));
+  EXPECT_FALSE(media_->Status().desktop_kept);
+}
+
+TEST_F(MediaE2EDesktop, AClientThatWantsNoDesktopGetsTheRealDisplay) {
+  std::string error;
+  ASSERT_TRUE(StartAndVanish(server_->port(), DesktopSpec{2880, 1800, 2.0}, &error)) << error;
+  ASSERT_TRUE(WaitFor([&] { return media_->Status().desktop_kept; }));
+  Frames frames;
+  ConnectResult r;
+  auto s = RemoteSession::Start(Options(&frames), &r);
+  ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  EXPECT_FALSE(s->session().desktop);
+  EXPECT_EQ(desktops_->Removed(), 1);
 }
 
 TEST_F(MediaE2EDesktop, SharesTheDisplayAsItIsWhenTheDesktopCannotBeBuilt) {
@@ -368,6 +379,32 @@ TEST_F(MediaE2E, TextModeIsAskedForAtTheStartAndChangedWhileRunning) {
   s->Close();
   EXPECT_TRUE(WaitFor([&] { return !media_->session_running(); }));
   EXPECT_FALSE(media_->Status().text_mode);
+}
+
+TEST_F(MediaE2E, NothingIsSentWhileTheClientsWindowIsHidden) {
+  Frames frames;
+  ConnectResult r;
+  auto s = RemoteSession::Start(Options(&frames), &r);
+  ASSERT_TRUE(s) << r.error << ": " << r.detail;
+  ASSERT_TRUE(WaitFor([&] { return frames.count > 0; }));
+  s->SetPicturePaused(true);
+  // What was on its way arrives; from then on nothing, whatever the screen
+  // does, and not even a refresh the viewer asks for.
+  std::this_thread::sleep_for(500ms);
+  const uint64_t encoded = media_->Status().stats.frames_encoded;
+  const int before = frames.count;
+  rda_viewer_request_keyframe(s->viewer());
+  std::this_thread::sleep_for(1s);
+  EXPECT_EQ(media_->Status().stats.frames_encoded, encoded);
+  EXPECT_EQ(frames.count, before);
+  // The session goes on meanwhile: the statistics still come.
+  const int reports = frames.stats_reports;
+  EXPECT_TRUE(WaitFor([&] { return frames.stats_reports > reports; }));
+  // Seen again: the refresh is there at once.
+  const auto t0 = std::chrono::steady_clock::now();
+  s->SetPicturePaused(false);
+  EXPECT_TRUE(WaitFor([&] { return frames.count > before; }, 5s));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 1s);
 }
 
 TEST_F(MediaE2E, ViewerWithoutTheTokenIsRefused) {

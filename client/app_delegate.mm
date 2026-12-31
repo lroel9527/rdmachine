@@ -769,7 +769,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   } else if (open) {
     const int64_t down = open.reconnectingSince ? static_cast<int64_t>(-open.reconnectingSince.timeIntervalSinceNow) : 0;
     [cell setStatus:@"正在重连…" tint:NSColor.systemOrangeColor];
-    cell.detail.stringValue = [NSString stringWithFormat:@"%@ · %@ · 断开 %@，最多重试 1 分钟", target, user, DurationText(down)];
+    cell.detail.stringValue = [NSString stringWithFormat:@"%@ · %@ · 断开 %@，最多重试 2 分钟", target, user, DurationText(down)];
     cell.action.title = @"显示窗口";
   } else {
     NSNumber* up = _online[target];
@@ -1597,7 +1597,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
     if (reused) {
       if (windowGone) return;  // the user closed it while it was trying: nothing to report
       // Reconnecting: keep trying while the window is open (minimized or
-      // behind others counts) and the minute has not passed.
+      // behind others counts) and its time (kReconnectFor) has not passed.
       const std::string& e = result.error;
       const bool transient = e == "connect_failed" || e == "connection_closed" || e == "timeout" ||
                              e == "media_failed" || e == "unavailable" || e == "busy" || e == "internal";
@@ -1716,7 +1716,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
                 detail:stopped ? @"那台 Mac 的服务停了，它一回来就会自动连上。"
                                : @"和那台 Mac 的连接断了，正在自动重新连接。"
                 symbol:stopped ? @"pause.circle" : @"arrow.clockwise"
-                 until:[NSDate dateWithTimeIntervalSinceNow:60]
+                 until:[NSDate dateWithTimeIntervalSinceNow:kReconnectFor]
               canRetry:YES];
     __weak AppDelegate* weakSelf = self;
     __weak RemoteWindowController* weakRetry = remote;
@@ -1727,7 +1727,7 @@ static NSTextField* Label(NSString* text, NSRect frame) {
       [NSObject cancelPreviousPerformRequestsWithTarget:me selector:@selector(reconnect:) object:r];
       [me reconnect:r];
     };
-    remote.reconnectUntil = [NSDate dateWithTimeIntervalSinceNow:60];
+    remote.reconnectUntil = [NSDate dateWithTimeIntervalSinceNow:kReconnectFor];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reconnect:) object:remote];
     [self performSelector:@selector(reconnect:) withObject:remote afterDelay:1.0];
     return;

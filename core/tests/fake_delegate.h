@@ -50,10 +50,15 @@ class FakeDelegate : public ServerDelegate {
     if (!g.audio) g.audio_reason = "disabled";
     return g;
   }
-  void EndSession() override {
+  void EndSession(SessionEnd how) override {
     std::lock_guard lock(mu);
     busy = false;
     ++ends;
+    last_end = how;
+  }
+  std::optional<SessionEnd> LastEnd() {
+    std::lock_guard lock(mu);
+    return last_end;
   }
   SessionCheck CheckSession(const SessionOrigin&) override {
     std::lock_guard lock(mu);
@@ -66,6 +71,7 @@ class FakeDelegate : public ServerDelegate {
   std::mutex mu;
   bool busy = false;
   int starts = 0, ends = 0;
+  std::optional<SessionEnd> last_end;
   SessionRequest last_request;
   SessionSecrets last_secrets;
   SessionOrigin last_origin;

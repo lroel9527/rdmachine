@@ -58,6 +58,14 @@ struct SessionCheck {
   std::string reason;
 };
 
+// How a session ended (ServerDelegate::EndSession).
+enum class SessionEnd {
+  kFinished,  // on purpose: closed at either end, or moved elsewhere
+  kCutOff,    // the connection was lost, or another client took over: one is
+              // expected back (as soon as the network is), so what was set up
+              // for the session may wait for it a while
+};
+
 // What the platform provides (on macOS: PAM and the rdaccel host).
 class ServerDelegate {
  public:
@@ -72,7 +80,7 @@ class ServerDelegate {
   virtual std::optional<SessionGrant> StartSession(const SessionRequest& request, const SessionSecrets& secrets,
                                                    const SessionOrigin& origin, std::string* error) = 0;
   // The control connection of a started session ended.
-  virtual void EndSession() = 0;
+  virtual void EndSession(SessionEnd how) = 0;
   // Asked a few times a second while a session runs or is moving (see
   // SessionCheck). The default keeps every session where it is.
   virtual SessionCheck CheckSession(const SessionOrigin& origin) {
@@ -106,6 +114,10 @@ class ServerSession {
   // ends a session when the delegate says so (CheckSession), and retries the
   // start of a moving session until it succeeds or kMoveTimeout passes.
   Output Tick();
+  // The connection is about to close without the client having said bye (it
+  // is gone, or a newer connection takes over): a session that runs then
+  // ends as cut off, not as finished.
+  void CutOff() { end_ = SessionEnd::kCutOff; }
   void set_local_ip(std::string ip) { local_ip_ = std::move(ip); }
 
   // kMoving: the session ended for a move and starts again elsewhere.
@@ -122,7 +134,7 @@ class ServerSession {
   Output OnSessionRequest(const SessionRequest& m);
   // Starts the session for `m`; nullopt with *error on failure.
   std::optional<SessionReady> TryStart(const SessionRequest& m, std::string* error);
-  void EndStarted();  // EndSession if a session was started and not ended yet
+  void EndStarted(SessionEnd how);  // EndSession if a session was started and not ended yet
 
   ServerDelegate& delegate_;
   ServerGuards guards_;
@@ -133,6 +145,7 @@ class ServerSession {
   State state_ = State::kExpectHello;
   int revision_ = 0;
   bool started_ = false;          // the delegate runs a session for this connection
+  SessionEnd end_ = SessionEnd::kFinished;  // how it ends when the connection closes (CutOff)
   SessionRequest last_request_;  // what a moved session starts again with
   Clock::time_point move_deadline_{}, next_try_{};
 };

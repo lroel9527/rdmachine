@@ -439,6 +439,9 @@ static NSImage* RDMWithInputSource(NSImage* symbol, NSImage* badge) {
       [self add:@"这次连接只能看不能控：没有辅助功能权限" action:@selector(openAccessibility:)];
     }
     [self add:@"断开当前连接" action:@selector(disconnect:)];
+  } else if (st.desktop_kept) {
+    [self add:@"客户端断线了，正在等它回来（桌面先留着）" action:nullptr];
+    [self add:@"不等了，恢复这台 Mac 的屏幕" action:@selector(releaseDesktop:)];
   } else {
     [self add:@"无连接" action:nullptr];
   }
@@ -486,6 +489,10 @@ static NSImage* RDMWithInputSource(NSImage* symbol, NSImage* badge) {
 
 - (void)disconnect:(id)sender {
   _runtime->Disconnect();
+}
+
+- (void)releaseDesktop:(id)sender {
+  _runtime->ReleaseDesktop();
 }
 
 // As an agent the fingerprint is the daemon's, known once the link to it is

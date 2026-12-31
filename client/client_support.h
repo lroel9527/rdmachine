@@ -47,6 +47,10 @@
 
 namespace rdmclient {
 
+// How long a window whose connection was lost tries to connect again: as
+// long as the server keeps its desktop (MediaHostOptions::keep_desktop).
+inline constexpr NSTimeInterval kReconnectFor = 120;
+
 struct StatsField {
   NSString* key;
   NSString* title;

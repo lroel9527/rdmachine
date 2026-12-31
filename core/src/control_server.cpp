@@ -151,10 +151,12 @@ void ControlServer::Serve(std::unique_ptr<TlsConnection> conn) {
             out = session.HandleBadMessage(r.error);
             break;
           case MessageChannel::Received::kClosed:
+            session.CutOff();
             open = false;
             continue;
           case MessageChannel::Received::kTimeout:
             if (now - last_heard >= std::chrono::milliseconds(options_.idle_timeout_ms)) {
+              session.CutOff();
               out.send.push_back(Bye{"idle_timeout"});
               out.close = true;
             } else if (now - last_heard >= std::chrono::milliseconds(options_.ping_interval_ms) &&
@@ -166,6 +168,7 @@ void ControlServer::Serve(std::unique_ptr<TlsConnection> conn) {
         }
         if (!out.close && replaced->load()) {
           // A newer connection takes over (TakeOver waits for this close).
+          session.CutOff();
           out.send.push_back(Bye{"session_replaced"});
           out.close = true;
         } else if (!out.close && disconnected->load()) {
@@ -179,6 +182,7 @@ void ControlServer::Serve(std::unique_ptr<TlsConnection> conn) {
         }
         for (const Message& m : out.send) {
           if (!channel.Send(m)) {
+            if (!out.close) session.CutOff();
             open = false;
             break;
           }
