@@ -240,7 +240,7 @@ TEST_F(MediaE2EDesktop, BuildsTheDesktopTheClientAsksFor) {
   // The desktop goes with the session.
   s->Close();
   EXPECT_TRUE(WaitFor([&] { return !media_->session_running(); }));
-  EXPECT_EQ(desktops_->Removed(), 1);
+  EXPECT_TRUE(WaitFor([&] { return desktops_->Removed() == 1; }));  // a moment after it
   EXPECT_FALSE(media_->Status().desktop);
 }
 
