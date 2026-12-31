@@ -184,6 +184,11 @@ class PictureServer : public ServerDelegate {
       *error = "internal";
       return std::nullopt;
     }
+    // One picture before the client comes, as a real server on a real network
+    // has: what the host says at the start then goes out in that order.
+    const std::vector<uint8_t> grey(320 * 200 * 4, 0x80);
+    const rda_image img{grey.data(), 320, 200, 320 * 4};
+    rda_host_submit_frame(p.host, &img, rda_now_us(), nullptr, 0);
     if (p.sync) p.sync->Start();
     if (p.extra_display) {
       const SessionSecrets own = ExtraDisplaySecrets(secrets, 0);

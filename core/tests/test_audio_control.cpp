@@ -36,6 +36,6 @@ TEST(AudioControl, TheOverlaySaysWhyThereIsNoSound) {
   EXPECT_EQ(AudioOffLine(false, "login_window", 3, true, true), "Audio: off (login window)");
   EXPECT_EQ(AudioOffLine(false, "unsupported", 3, true, true), "Audio: off (server cannot capture)");
   EXPECT_EQ(AudioOffLine(false, "", 3, false, false), "Audio: off (turned off here)");
-  // Started with sound off, View > Play Sound turned on since: not "older server".
+  // Started with sound off, turned on in the menu since: not "older server".
   EXPECT_EQ(AudioOffLine(false, "", 3, false, true), "Audio: off (reconnect to hear sound)");
 }

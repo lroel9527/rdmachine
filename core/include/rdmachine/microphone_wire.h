@@ -21,7 +21,8 @@ constexpr uint32_t kMicrophoneOfferMessageType = 0x10019;
 struct MicrophoneOffer {
   bool on = false;
   // Why it gives no sound, for the server's menu and log: "no_permission",
-  // "no_device" or "failed". Empty: nothing is wrong as far as it knows.
+  // "no_device", "failed", or "not_taken" (it is heard here, and the picture's
+  // connection does not take it). Empty: nothing is wrong as far as it knows.
   std::string problem;
 
   bool operator==(const MicrophoneOffer&) const = default;

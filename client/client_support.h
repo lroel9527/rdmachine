@@ -88,7 +88,7 @@ bool TextMode();
 extern NSString* const kPlaySoundKey;
 extern NSString* const kPlaySoundChanged;
 bool PlaySound();
-// View > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md), and how it
+// 声音 > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md), and how it
 // sounds. Posted for either: kMicrophoneChanged.
 extern NSString* const kShareMicrophoneKey;
 extern NSString* const kCancelEchoKey;

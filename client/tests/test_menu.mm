@@ -25,6 +25,13 @@ NSMenuItem* Find(NSMenu* menu, NSString* title) {
   return nil;
 }
 
+NSMenu* Named(NSMenu* bar, NSString* title) {
+  for (NSMenuItem* i in bar.itemArray) {
+    if ([i.submenu.title isEqualToString:title]) return i.submenu;
+  }
+  return nil;
+}
+
 int Lost(NSMenu* menu, id target) {
   int n = 0;
   for (NSMenuItem* i in menu.itemArray) {
@@ -49,7 +56,11 @@ TEST(Menu, TheMicrophoneIsOffUntilTurnedOnAndSaysWhatIsMissing) {
   NSMenuItem* microphone = Find(bar, @"让远程电脑使用这台 Mac 的麦克风");
   NSMenuItem* echo = Find(bar, @"消除回声");
   ASSERT_TRUE(microphone && echo);
-  EXPECT_EQ([microphone.menu indexOfItem:microphone], [microphone.menu indexOfItem:Find(bar, @"播放远程电脑的声音")] + 1);
+  // What has to do with sound has a menu of its own, and is nowhere else.
+  for (NSString* title in @[ @"播放远程电脑的声音", @"让远程电脑使用这台 Mac 的麦克风", @"消除回声" ]) {
+    EXPECT_TRUE([Find(bar, title).menu.title isEqualToString:@"声音"]) << title.UTF8String;
+    EXPECT_FALSE(Find(Named(bar, @"显示"), title)) << title.UTF8String;
+  }
 
   EXPECT_TRUE([app validateMenuItem:microphone]);
   EXPECT_EQ(microphone.state, NSControlStateValueOff);

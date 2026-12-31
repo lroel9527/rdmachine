@@ -100,6 +100,7 @@ struct RemoteSession::Picture {
   bool listening = false;
   std::chrono::steady_clock::time_point listening_since{};
   uint64_t voice_packets = 0;  // when it began
+  std::atomic<bool> refused{false};  // the last of its sound was not taken (rda_viewer_submit_voice)
   // Its messages to the application: they go straight on once `open`, and
   // wait until then (under gate_mu_).
   std::atomic<bool> open{false};
@@ -424,8 +425,9 @@ void RemoteSession::FollowMicrophone() {
   if (wanted) {
     p.listening_since = std::chrono::steady_clock::now();
     p.voice_packets = st.voice_packets;
-    options_.microphone->Listen(&p, [viewer = p.viewer](const float* mono, size_t frames, uint64_t t) {
-      rda_viewer_submit_voice(viewer, mono, frames, t);
+    p.refused = false;
+    options_.microphone->Listen(&p, [&p](const float* mono, size_t frames, uint64_t t) {
+      p.refused = rda_viewer_submit_voice(p.viewer, mono, frames, t) != RDA_OK;
     });
     return;
   }
@@ -437,7 +439,7 @@ void RemoteSession::FollowMicrophone() {
   ClientReport::Microphone& how = r.microphone.emplace();
   how.seconds = static_cast<double>(MsSince(p.listening_since)) / 1000.0;
   how.packets = st.voice_packets - p.voice_packets;
-  how.problem = OfferLocked().problem;
+  how.problem = p.refused ? "not_taken" : OfferLocked().problem;
   how.start_ms = m.state ? m.start_ms : -1;
   how.cancel_ms = m.cancels_echo ? m.cancel_start_ms : -1;
   how.first_db = m.first_level_db;
@@ -450,7 +452,10 @@ void RemoteSession::CheckMicrophone() {
   const rda_microphone_status m = options_.microphone->status();
   std::lock_guard lock(mu_);
   if (!picture_ || !picture_->listening || m.state == 0) return;
-  const char* fault = m.state == RDA_MICROPHONE_NO_DEVICE ? "no_device" : m.state == RDA_MICROPHONE_FAILED ? "failed" : "";
+  const char* fault = m.state == RDA_MICROPHONE_NO_DEVICE ? "no_device"
+                      : m.state == RDA_MICROPHONE_FAILED  ? "failed"
+                      : picture_->refused                 ? "not_taken"
+                                                          : "";
   if (microphone_fault_ == fault) return;
   microphone_fault_ = fault;
   SayPauses();

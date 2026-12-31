@@ -25,7 +25,7 @@ struct AudioControl {
 // The client overlay's line for a session without sound (docs/audio.md,
 // 10): why there is none. `revision`: what both sides speak (sound needs 3);
 // `requested`: whether this session asked for sound; `wanted_now`: whether
-// the user wants it now (View > Play Sound).
+// the user wants it now (声音 > 播放远程电脑的声音).
 std::string AudioOffLine(bool session_has_audio, const std::string& audio_reason, int revision, bool requested,
                          bool wanted_now);
 

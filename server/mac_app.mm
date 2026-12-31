@@ -92,6 +92,7 @@ NSString* MicrophoneText(const rdm::MediaHostStatus& st) {
   NSString* wrong = m.problem.empty()             ? nil
                     : m.problem == "no_permission" ? @"客户端没有麦克风权限"
                     : m.problem == "no_device"     ? @"客户端那台 Mac 没有麦克风"
+                    : m.problem == "not_taken"     ? @"客户端的声音发不过来"
                                                    : @"客户端的麦克风打不开";
   switch (*m.state) {
     case rdm::MicrophoneState::kNoDriver: return @"麦克风：驱动没有装好";

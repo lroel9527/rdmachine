@@ -32,6 +32,7 @@ TEST(MicrophoneWire, Line) {
   EXPECT_EQ(rdm::MicrophoneLine(S::kRecording, "no_device", 0), "Mic: off (this Mac has no microphone)");
   EXPECT_EQ(rdm::MicrophoneLine(S::kReady, "no_permission", 0), "Mic: off (this Mac needs the Microphone permission)");
   EXPECT_EQ(rdm::MicrophoneLine(S::kNoDriver, "no_permission", 0), "Mic: off (server's driver is not installed)");
+  EXPECT_EQ(rdm::MicrophoneLine(S::kRecording, "not_taken", 0), "Mic: off (the server does not take it)");
   EXPECT_EQ(rdm::MicrophoneLine(std::nullopt, "", 0), "Mic: off (needs a newer server)");
 }
 

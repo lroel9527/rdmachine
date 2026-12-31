@@ -533,6 +533,24 @@ TEST_F(RemoteSessionTest, AnOlderServerIsToldAndNothingComesOfIt) {
   EXPECT_EQ(mic->status().state, 0);
 }
 
+TEST_F(RemoteSessionTest, SoundThatIsNotTakenIsSaid) {
+  // (as a client before 7.7.0's build 220 with a server that had a picture
+  // before it came: it heard its microphone, sent nothing, and nobody knew)
+  auto& at = server_.place(0);
+  at.voice = false;
+  at.says = {{kState, Is(MicrophoneState::kRecording)}};
+  auto o = Options();
+  auto mic = o.microphone = std::make_shared<SharedMicrophone>(nullptr, true);
+  o.microphone_offer = {true, ""};
+  auto s = Start(std::move(o));
+  ASSERT_TRUE(s);
+  EXPECT_TRUE(WaitFor([&] { return at.LastHeard(kOffer) == R"({"on":true,"problem":"not_taken"})"; }));
+  EXPECT_EQ(s->microphone_problem(), "not_taken");
+  ASSERT_TRUE(at.Say(kState, Is(MicrophoneState::kReady)));
+  ASSERT_TRUE(WaitFor([&] { return at.LastHeard(kClientReportMessageType).has_value(); }));
+  EXPECT_EQ(DecodeClientReport(*at.LastHeard(kClientReportMessageType))->microphone->problem, "not_taken");
+}
+
 TEST(SharedMicrophone, OneForAllAndClosedAfterTheLast) {
   std::vector<std::string> log;
   std::mutex mu;

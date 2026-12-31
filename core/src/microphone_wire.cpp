@@ -71,6 +71,7 @@ std::string MicrophoneLine(std::optional<MicrophoneState> state, const std::stri
   }
   if (problem == "no_permission") return off("this Mac needs the Microphone permission");
   if (problem == "no_device") return off("this Mac has no microphone");
+  if (problem == "not_taken") return off("the server does not take it");
   if (!problem.empty()) return off("this Mac's microphone does not open");
   if (*state == MicrophoneState::kAvailable) return "Mic: starting";
   if (*state == MicrophoneState::kReady) return "Mic: ready";

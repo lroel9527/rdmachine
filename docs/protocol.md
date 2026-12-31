@@ -238,7 +238,7 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 修订 3（5.0.0），设计和取舍见[声音](audio.md)。被控 Mac 的系统声音（Process Tap）用 Opus 编码，走 rdaccel 的数据报（不重传、排在画面前、加密），只有 UDP 上有；TCP 上没有声音。
 
-- **会话开始时**：客户端在 `session_request` 里带 `audio: true`（Mac 客户端：菜单 显示 → 播放远程电脑的声音，默认开；命令行客户端：`--audio`，永远用空设备）。服务端设置“把这台 Mac 的声音传给客户端”开着、不是登录窗口时开始传，`session_ready.audio` 为 `true`；否则 `false` 加 `audio_reason`。客户端只给主画面的 viewer 打开声音（rdaccel 的 `rda_viewer_config.audio`），扩展桌面的其余画面没有。rdaccel 在 viewer 连上、握手里说了要声音时才开始采集（本机静音也从那时起），viewer 走了就停。
+- **会话开始时**：客户端在 `session_request` 里带 `audio: true`（Mac 客户端：菜单 声音 → 播放远程电脑的声音，默认开；命令行客户端：`--audio`，永远用空设备）。服务端设置“把这台 Mac 的声音传给客户端”开着、不是登录窗口时开始传，`session_ready.audio` 为 `true`；否则 `false` 加 `audio_reason`。客户端只给主画面的 viewer 打开声音（rdaccel 的 `rda_viewer_config.audio`），扩展桌面的其余画面没有。rdaccel 在 viewer 连上、握手里说了要声音时才开始采集（本机静音也从那时起），viewer 走了就停。
 - **只在修订 ≥ 3 时用**：服务端在协商出的修订不够时把 `session_request.audio` 当成 false，回复里也不带这两个字段；旧服务端忽略这个字段、不回 `audio`，客户端就不开声音；旧客户端不发，服务端不采集。两个方向都照常工作，只是没有声音。
 - **会话中途**：rdaccel 应用消息，类型 `0x10013`（`RDA_MSG_USER_FIRST + 0x13`，`kAudioControlMessageType`），客户端到服务端，JSON `{"paused":false}`。`paused` 为真：用户在菜单里关了声音，或者客户端的默认输出静了音、音量为 0（没人听得到）。服务端调用 `rda_host_set_audio_paused`，不编码也不发；本机照旧静音。恢复时当成新的一段声音。不认识的字段忽略。会话迁移后客户端把暂停状态再发一次。
 - **档位**不单独传：服务端在会话开始时和每次收到文字模式消息时，`text_mode` 为真就用省流量的档位（20 ms 一帧、立体声 96 kbps），否则普通档位（10 ms、160 kbps）。
@@ -251,7 +251,7 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 7.7.0，设计和取舍见[麦克风](microphone.md)。客户端这台 Mac 的麦克风，给被控 Mac 上的应用用：那边多一个“RDMachine 麦克风”。语音走 rdaccel 的数据报（`rda_viewer_submit_voice`，3.11.0），这里只有两条消息，都是 rdaccel 应用消息、JSON，走主画面的连接。
 
-- **`0x10019` 给不给**（`RDA_MSG_USER_FIRST + 0x19`，`kMicrophoneOfferMessageType`），客户端到服务端：`{"on":true}`；用不了时带原因 `{"on":true,"problem":"no_permission"}`（或 `no_device`、`failed`）。菜单 显示 → 让远程电脑使用这台 Mac 的麦克风，默认关；关着就不发。每条新的画面连接重新说一次，变了再说。
+- **`0x10019` 给不给**（`RDA_MSG_USER_FIRST + 0x19`，`kMicrophoneOfferMessageType`），客户端到服务端：`{"on":true}`；用不了时带原因 `{"on":true,"problem":"no_permission"}`（或 `no_device`、`failed`；`not_taken` 是客户端收到了声音，但画面连接不收）。菜单 声音 → 让远程电脑使用这台 Mac 的麦克风，默认关；关着就不发。每条新的画面连接重新说一次，变了再说。
 - **`0x1001A` 现在怎么样**（`RDA_MSG_USER_FIRST + 0x1A`，`kMicrophoneStateMessageType`），服务端到客户端：`{"state":"recording"}`。画面连上时说一次，之后变了才说。
 
 | `state` | 意思 | 客户端做什么 |

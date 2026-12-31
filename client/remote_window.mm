@@ -1372,7 +1372,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [self desktopNeedsUpdate];
 }
 
-// Main thread. View > Play Sound changed: the running session's sound is
+// Main thread. 声音 > 播放远程电脑的声音 changed: the running session's sound is
 // paused or resumed (a session that starts later asks for it or not).
 - (void)playSoundChanged {
   if (_session) _session->SetAudioPaused(!PlaySound());

@@ -36,7 +36,7 @@ NSString* const kTextModeChanged = @"RDMTextModeChanged";
 
 bool TextMode() { return [NSUserDefaults.standardUserDefaults boolForKey:kTextModeKey]; }
 
-// View > Play Sound from Remote Computer (docs/audio.md): ask for the
+// 声音 > 播放远程电脑的声音 (docs/audio.md): ask for the
 // server's sound and play it here. On unless turned off; remembered. Turning
 // it off pauses the running session's sound (the server sends nothing) and
 // leaves it out of later sessions; turning it on resumes it.
@@ -48,7 +48,7 @@ bool PlaySound() {
   return [d objectForKey:kPlaySoundKey] ? [d boolForKey:kPlaySoundKey] : true;
 }
 
-// View > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md): off unless the
+// 声音 > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md): off unless the
 // user turns it on; remembered. 消除回声: on unless turned off.
 NSString* const kShareMicrophoneKey = @"ShareMicrophone";
 NSString* const kCancelEchoKey = @"MicrophoneCancelEcho";
