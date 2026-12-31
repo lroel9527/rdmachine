@@ -46,31 +46,49 @@ TEST_F(StatsFieldsTest, TheUpscalerLineIsAFieldOnByDefault) {
 // Nothing picked yet: the first field turned off stays off, the traffic total
 // too (until 7.2.4 it came straight back on).
 TEST_F(StatsFieldsTest, TheFirstPickSticks) {
-  for (NSString* key in @[ @"traffic", @"upscale", @"fps" ]) {
+  for (NSString* key in @[ @"traffic", @"upscale", @"microphone", @"fps" ]) {
     Clear();
     Toggle(key);
     EXPECT_FALSE([StatsFieldsOn() containsObject:key]) << key.UTF8String;
   }
 }
 
-// A pick made by 6.0 to 7.2.3: the upscaler line stays on once, the rest of
-// the pick is kept, and turning the line off then sticks.
-TEST_F(StatsFieldsTest, AnOlderPickKeepsTheUpscalerLineOnce) {
+// A pick made by 6.0 to 7.2.3: the upscaler line stays on once, and so does
+// the microphone's (7.7.0), the rest of the pick is kept, and turning the
+// lines off then sticks.
+TEST_F(StatsFieldsTest, AnOlderPickGetsTheLaterLinesOnce) {
   NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
   [d setObject:@[ @"fps", @"bitrate" ] forKey:kStatsFieldsKey];
   [d setObject:@[ @"traffic" ] forKey:kStatsFieldsKnownKey];
-  EXPECT_TRUE(On(@[ @"fps", @"bitrate", @"upscale" ]));
+  EXPECT_TRUE(On(@[ @"fps", @"bitrate", @"upscale", @"microphone" ]));
   Toggle(@"upscale");
+  Toggle(@"microphone");
   EXPECT_TRUE(On(@[ @"fps", @"bitrate" ]));
 }
 
-// A pick from before 6.0 (nothing known): both later fields come on once.
-TEST_F(StatsFieldsTest, APickFromBefore6GetsBothLaterFieldsOnce) {
+// A pick from before 6.0 (nothing known): all later fields come on once.
+TEST_F(StatsFieldsTest, APickFromBefore6GetsAllLaterFieldsOnce) {
   [NSUserDefaults.standardUserDefaults setObject:@[ @"latency" ] forKey:kStatsFieldsKey];
-  EXPECT_TRUE(On(@[ @"latency", @"traffic", @"upscale" ]));
+  EXPECT_TRUE(On(@[ @"latency", @"traffic", @"upscale", @"microphone" ]));
   Toggle(@"traffic");
   Toggle(@"upscale");
+  Toggle(@"microphone");
   EXPECT_TRUE(On(@[ @"latency" ]));
+}
+
+// The microphone (docs/microphone.md): nothing is offered to a server unless
+// the user turned it on, and what is remembered is the user's choice.
+TEST(MicrophoneSettings, OffUnlessTurnedOnAndTheEchoIsTakenOut) {
+  NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+  [d removeObjectForKey:kShareMicrophoneKey];
+  [d removeObjectForKey:kCancelEchoKey];
+  EXPECT_FALSE(ShareMicrophone());
+  EXPECT_TRUE(CancelEcho());
+  EXPECT_EQ(MicrophoneOfferNow(), rdm::MicrophoneOffer{});
+  [d setBool:YES forKey:kShareMicrophoneKey];
+  EXPECT_TRUE(MicrophoneOfferNow().on);  // with "no_permission" where macOS gives none
+  EXPECT_EQ(TheMicrophone()->status().state, 0);  // to be on offer opens nothing
+  [d removeObjectForKey:kShareMicrophoneKey];
 }
 
 }  // namespace

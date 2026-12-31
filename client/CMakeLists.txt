@@ -16,4 +16,4 @@ add_executable(rdmachine-client main.mm app_delegate.mm connections.mm remote_wi
   picture_presenter.mm client_support.mm keyboard_grab.mm input_source_icon.mm app_update.mm report_book.cpp)
 target_compile_options(rdmachine-client PRIVATE -fobjc-arc)
 target_link_libraries(rdmachine-client PRIVATE rdmachine::session rdm_upscaler
-  "-framework AppKit" "-framework IOSurface" "-framework QuartzCore")
+  "-framework AppKit" "-framework IOSurface" "-framework QuartzCore" "-framework AVFoundation")

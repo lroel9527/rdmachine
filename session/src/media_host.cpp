@@ -24,6 +24,8 @@ static_assert(kSessionStatsMessageType == RDA_MSG_USER_FIRST + 2, "an applicatio
 static_assert(kDesktopRequestMessageType == RDA_MSG_USER_FIRST + 3, "an application message type");
 static_assert(kPictureModeMessageType == RDA_MSG_USER_FIRST + 4, "an application message type");
 static_assert(kAudioControlMessageType == RDA_MSG_USER_FIRST + 0x13, "an application message type");
+static_assert(kMicrophoneOfferMessageType == RDA_MSG_USER_FIRST + 0x19 && kMicrophoneStateMessageType == RDA_MSG_USER_FIRST + 0x1A,
+              "application message types");
 static_assert(kClipboardTextMessageType == RDA_MSG_CLIPBOARD_TEXT, "rdaccel's clipboard text message");
 static_assert(kClipboardHelloMessageType == RDA_MSG_USER_FIRST + 5 && kClipboardCancelMessageType == RDA_MSG_USER_FIRST + 9,
               "application message types");
@@ -246,6 +248,7 @@ MediaHostStatus MediaHost::Status() {
     s.client_input_source = client_input_source_;
     s.input_source = input_source_;
   }
+  if (options_.microphone) s.microphone = options_.microphone->status();
   if (options_.ime && !options_.login_window) {
     bool in_use;
     {
@@ -353,6 +356,11 @@ void MediaHost::OnMessage(void* user, uint32_t type, const uint8_t* payload, siz
         rda_host_set_audio_paused(h, c->paused ? 1 : 0);
         if (was != c->paused) self->Log(c->paused ? "sound paused (the client cannot hear it)" : "sound resumed");
       }
+    }
+  }
+  if (type == kMicrophoneOfferMessageType && self->options_.microphone) {
+    if (auto offer = DecodeMicrophoneOffer(std::string(reinterpret_cast<const char*>(payload), n))) {
+      self->options_.microphone->Offer(*offer);
     }
   }
   if (type == kDesktopRequestMessageType) {
@@ -1081,6 +1089,11 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
   // out, and a remote user clicks into a menu they cannot see.
   cfg.capture_own_windows = 1;
   cfg.text_mode = request.text_mode ? 1 : 0;
+  // The client's microphone (docs/microphone.md): why this session has none.
+  std::optional<MicrophoneState> no_microphone;
+  if (options_.login_window) no_microphone = MicrophoneState::kLoginWindow;
+  else if (!options_.take_microphone || view_only) no_microphone = MicrophoneState::kOff;
+  cfg.voice = options_.microphone && !no_microphone ? 1 : 0;
   cfg.user = this;
   cfg.on_auth = &MediaHost::OnAuth;
   cfg.on_input = &MediaHost::OnInput;
@@ -1184,6 +1197,17 @@ std::optional<SessionGrant> MediaHost::StartSession(const SessionRequest& reques
   }
   picture_paused_ms_ = 0;
   mode_host_ = host;
+  if (options_.microphone) {
+    // (EndSession ends it before the host goes)
+    VirtualMicrophone::Session ms;
+    ms.refused = no_microphone;
+    ms.read = [host](float* mono, size_t frames) { return rda_host_read_voice(host, mono, frames); };
+    ms.tell = [host](MicrophoneState state) {
+      const std::string m = EncodeMicrophoneState(state);
+      return rda_host_send_message(host, kMicrophoneStateMessageType, reinterpret_cast<const uint8_t*>(m.data()), m.size()) == RDA_OK;
+    };
+    options_.microphone->Begin(std::move(ms));
+  }
   status_ = MediaHostStatus{};
   status_.running = true;
   status_.origin = origin;
@@ -1280,6 +1304,10 @@ void MediaHost::LogTraffic(rda_host* host) {
   Log("sent " + FormatTraffic(s.wire_bytes_sent) + " over the network, " + FormatTraffic(s.bytes_sent) +
       " of it pictures, text and sound; " + std::to_string(s.packets_sent) + " packets, " + std::to_string(lost) +
       " lost, " + std::to_string(s.fec_parity_sent) + " parities");
+  if (s.voice_packets == 0) return;
+  Log("the client's microphone: " + std::to_string(s.voice_packets * 20 / 1000) + " s of sound, " + FormatTraffic(s.voice_bytes) +
+      "; " + std::to_string(s.voice_lost) + " of " + std::to_string(s.voice_packets) + " packets missed, " +
+      std::to_string(s.voice_late) + " late, " + std::to_string(s.voice_underruns) + " gaps");
 }
 
 void MediaHost::StopStats() {
@@ -1643,6 +1671,7 @@ void MediaHost::StartExtraHosts(const SessionRequest& request, const SessionSecr
 }
 
 void MediaHost::ReleaseDesktop() {
+  if (options_.microphone) options_.microphone->Release();
   std::lock_guard life(life_mu_);
   kept_.Remove();
 }
@@ -1650,6 +1679,7 @@ void MediaHost::ReleaseDesktop() {
 void MediaHost::ExpireDesktop() {
   if (!kept_.holding()) return;
   Log("the user at this computer takes the screen back");
+  if (options_.microphone) options_.microphone->Release();
   kept_.Expire();
 }
 
@@ -1685,6 +1715,10 @@ void MediaHost::EndSession(SessionEnd how) {
     clipboard_host_ = nullptr;
     mode_host_ = nullptr;
     text_mode_ = false;
+    // After a drop the microphone waits for the client, as the desktop does.
+    if (options_.microphone) {
+      options_.microphone->End(how == SessionEnd::kCutOff ? options_.keep_desktop : std::chrono::milliseconds(0));
+    }
     // The sound first: the capture ends and this computer's own sound is
     // back before anything else goes.
     if (audio_) rda_host_stop_audio(host);

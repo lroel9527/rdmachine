@@ -56,12 +56,28 @@ struct ClientReport {
   };
   std::optional<Seen> seen;
 
+  // This computer's microphone was open for an application over there
+  // (docs/microphone.md), said once it is not any more. Numbers only, nothing
+  // of the sound.
+  struct Microphone {
+    double seconds = 0;
+    uint64_t packets = 0;  // 20 ms each
+    // From opening it to its first sound; and to the echo's being cancelled.
+    // Negative: that did not happen.
+    double start_ms = -1, cancel_ms = -1;
+    double first_db = 0, after_db = 0;  // mean levels, dBFS: the first 5 s, and after them
+    std::string problem;                // MicrophoneOffer::problem at the end
+
+    bool operator==(const Microphone&) const = default;
+  };
+  std::optional<Microphone> microphone;
+
   bool operator==(const ClientReport&) const = default;
 };
 
-// JSON: {"who":{...}} or {"seen":{...}}, or both.
+// JSON: {"who":{...}}, {"seen":{...}} or {"microphone":{...}}, or several.
 std::string EncodeClientReport(const ClientReport& r);
-// nullopt for anything that is not a JSON object with one of the two; missing
+// nullopt for anything that is not a JSON object with one of them; missing
 // and mistyped fields keep their defaults (so later fields can be added).
 std::optional<ClientReport> DecodeClientReport(const std::string& payload);
 

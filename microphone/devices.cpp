@@ -1,5 +1,7 @@
 #include "devices.h"
 
+#include <algorithm>
+
 #include "microphone_ids.h"
 
 namespace rdm::microphone {
@@ -18,6 +20,16 @@ UInt32 Number(AudioObjectID id, AudioObjectPropertySelector what, UInt32 otherwi
   const auto a = At(what);
   UInt32 v = otherwise, size = sizeof(v);
   return AudioObjectGetPropertyData(id, &a, 0, nullptr, &size, &v) == noErr ? v : otherwise;
+}
+
+std::vector<AudioObjectID> List(AudioObjectID id, AudioObjectPropertySelector what, AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
+  const auto a = At(what, scope);
+  UInt32 size = 0;
+  if (AudioObjectGetPropertyDataSize(id, &a, 0, nullptr, &size) != noErr) return {};
+  std::vector<AudioObjectID> v(size / sizeof(AudioObjectID));
+  if (AudioObjectGetPropertyData(id, &a, 0, nullptr, &size, v.data()) != noErr) return {};
+  v.resize(size / sizeof(AudioObjectID));  // fewer by now
+  return v;
 }
 
 UInt32 Streams(AudioObjectID id, AudioObjectPropertyScope scope) {
@@ -58,6 +70,32 @@ bool IsOurs(AudioObjectID id, Device which, std::string* why) {
     return no("it has other streams than ours");
   }
   return true;
+}
+
+bool IsRecorded(AudioObjectID microphone) {
+  return microphone != kAudioObjectUnknown && Number(microphone, kAudioDevicePropertyDeviceIsRunningSomewhere, 0) == 1;
+}
+
+std::vector<Recorder> Recorders(AudioObjectID microphone) {
+  std::vector<Recorder> all;
+  for (AudioObjectID p : List(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList)) {
+    if (Number(p, kAudioProcessPropertyIsRunningInput, 0) != 1) continue;
+    const auto devices = List(p, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput);
+    if (std::find(devices.begin(), devices.end(), microphone) == devices.end()) continue;
+    Recorder r;
+    r.pid = static_cast<pid_t>(Number(p, kAudioProcessPropertyPID, 0));
+    const auto a = At(kAudioProcessPropertyBundleID);
+    CFStringRef id = nullptr;
+    UInt32 size = sizeof(id);
+    if (AudioObjectGetPropertyData(p, &a, 0, nullptr, &size, &id) == noErr && id) {
+      char b[256] = {};
+      CFStringGetCString(id, b, sizeof b, kCFStringEncodingUTF8);
+      CFRelease(id);
+      r.bundle_id = b;
+    }
+    all.push_back(std::move(r));
+  }
+  return all;
 }
 
 AudioObjectID StartOurs(Device which, AudioDeviceIOProc proc, void* user, AudioDeviceIOProcID* started, std::string* why) {

@@ -121,6 +121,7 @@ TEST(ServerSettings, DefaultsRoundTripAndBadValues) {
   EXPECT_EQ(s, ServerSettings{});  // no file yet
   EXPECT_TRUE(s.send_audio);        // sound on by default,
   EXPECT_TRUE(s.mute_local_audio);  // and this computer silent while it is sent
+  EXPECT_TRUE(s.take_microphone);
 
   s.port = 4200;
   s.view_only = true;
@@ -129,6 +130,7 @@ TEST(ServerSettings, DefaultsRoundTripAndBadValues) {
   s.bitrate_kbps = 6000;
   s.send_audio = false;
   s.mute_local_audio = false;
+  s.take_microphone = false;
   ASSERT_TRUE(SaveServerSettings(t.path() + "/new", s, &error)) << error;
   EXPECT_EQ(Mode(ServerSettingsPath(t.path() + "/new")), 0600);
   ServerSettings back;

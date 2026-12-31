@@ -222,6 +222,14 @@ do_install() {
     pkill -x rdmachine-ime 2>/dev/null || true
   fi
 
+  # The microphone's driver (docs/microphone.md, 11) lives where macOS's sound
+  # service looks for them. Where this version of it is in already, nothing
+  # happens; only a new one makes that service start again.
+  microphone="$APP/Contents/Resources/rdmachine-microphone"
+  if [ -x "$microphone" ]; then
+    "$microphone" install --or-later || echo "note: clients cannot give their microphone here (above); all else works" >&2
+  fi
+
   user="${SUDO_USER:-}"
   if [ -z "$user" ] || [ "$user" = root ]; then user=$(console_user); fi
   home=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
@@ -267,6 +275,7 @@ do_install() {
 
 do_uninstall() {
   need_root uninstall
+  installed_app
   uid=$(console_uid)
   [ "$uid" != 0 ] && launchctl bootout "gui/$uid/$SESSION_LABEL" 2>/dev/null || true
   launchctl bootout "system/$DAEMON_LABEL" 2>/dev/null || true
@@ -275,6 +284,8 @@ do_uninstall() {
   rm -rf "$SYS_DIR"
   pkill -x rdmachine-ime 2>/dev/null || true
   rm -rf "$IME_APP"
+  microphone="$APP/Contents/Resources/rdmachine-microphone"
+  if [ -x "$microphone" ]; then "$microphone" uninstall --or-later || true; fi
   echo "removed the daemon, the agents and $SYS_DIR (logs kept); start RDMachine Server.app to serve without them"
 }
 
@@ -301,6 +312,8 @@ do_status() {
     lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk '/rdmachine/ {print "listening:    " $9 " (pid " $2 ")"}' | sort -u
   fi
   echo "console:      $(console_user)"
+  microphone="$APP/Contents/Resources/rdmachine-microphone"
+  if [ -x "$microphone" ]; then "$microphone" status | sed 's/^rdmachine-microphone: /microphone:   /'; fi
   return 0
 }
 

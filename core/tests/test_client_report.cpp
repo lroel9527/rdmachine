@@ -58,6 +58,21 @@ TEST(ClientReport, TheLinesOfTheLog) {
             "1 pictures not decoded; 3 keyframes asked for");
 }
 
+TEST(ClientReport, TheMicrophone) {
+  ClientReport r;
+  r.microphone = ClientReport::Microphone{.seconds = 35.2, .packets = 1700, .start_ms = 310, .cancel_ms = 3200, .first_db = -31.5, .after_db = -28, .problem = ""};
+  EXPECT_EQ(rdm::DecodeClientReport(rdm::EncodeClientReport(r)), r);
+  EXPECT_EQ(rdm::DescribeClientReport(r), "its microphone was open for 35 s: first sound after 310 ms, -32 dBFS in the first 5 s, -28 after, "
+                                     "1700 packets, echo cancelled since 3200 ms");
+  r.microphone->after_db = -120;
+  r.microphone->cancel_ms = -1;
+  EXPECT_EQ(rdm::DescribeClientReport(r), "its microphone was open for 35 s: first sound after 310 ms, -32 dBFS in the first 5 s, "
+                                          "1700 packets, echo not cancelled");
+  r.microphone = ClientReport::Microphone{.seconds = 2, .problem = "no_device"};
+  EXPECT_EQ(rdm::DecodeClientReport(rdm::EncodeClientReport(r)), r);
+  EXPECT_EQ(rdm::DescribeClientReport(r), "its microphone was open for 2 s (no_device) and gave no sound");
+}
+
 TEST(ClientReport, WhatIsNotUnderstoodIsNoReport) {
   for (const char* odd : {"", "not json", "[1]", "{}", R"({"who":"me"})", R"({"seen":7,"later":1})"}) {
     EXPECT_FALSE(rdm::DecodeClientReport(odd)) << odd;

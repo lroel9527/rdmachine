@@ -2,15 +2,17 @@
 # rdmachine-microphone: puts the driver of the RDMachine microphone in, or
 # takes it out (docs/microphone.md, 1.2 and 11).
 #
-#   sudo rdmachine-microphone install [--silent-only]
-#   sudo rdmachine-microphone uninstall [--silent-only]
+#   sudo rdmachine-microphone install [--silent-only | --or-later]
+#   sudo rdmachine-microphone uninstall [--silent-only | --or-later]
 #        rdmachine-microphone status
 #
 # macOS's sound service (coreaudiod) notices a driver only when it starts, so
 # both restart it, and only while no process plays anything: the sound of
 # whatever played would stop, and could come back out of this Mac's speaker.
 # --silent-only also wants the speaker at volume 0 or muted, before and after.
-# Nothing here plays a sound or changes a volume.
+# --or-later (rdmachine-service): while something plays, the files change all
+# the same and the sound service is left alone: it notices when this Mac
+# starts next. Nothing here plays a sound or changes a volume.
 #
 # If the sound service does not come back with the driver in, the driver is
 # taken out again.
@@ -63,11 +65,13 @@ restart_sound_service() {
 }
 
 silent=""
+later=""
 cmd=${1:-status}
 [ $# -gt 0 ] && shift
 while [ $# -gt 0 ]; do
   case "$1" in
     --silent-only) silent=--silent; shift ;;
+    --or-later) later=1; shift ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -81,7 +85,11 @@ case "$cmd" in
       say "version $(version_of "$driver") is in already"
       exit 0
     fi
-    all_quiet || die "not now: nothing changed"
+    if ! all_quiet; then
+      [ -n "$later" ] || die "not now: nothing changed"
+    else
+      later=""
+    fi
     mkdir -p "$plugins"
     # Never written over in place: macOS kills a program whose file changed
     # under its signature.
@@ -90,6 +98,10 @@ case "$cmd" in
     chown -R root:wheel "$installed"
     chmod -R u=rwX,go=rX "$installed"
     codesign --verify --strict "$installed" || { rm -rf "$installed"; die "the copy's signature is not valid: taken out again"; }
+    if [ -n "$later" ]; then
+      say "version $(version_of "$installed") copied; something plays now, so macOS takes it when this Mac starts next"
+      exit 0
+    fi
     say "version $(version_of "$installed") copied; restarting macOS's sound service"
     if ! restart_sound_service; then
       rm -rf "$installed"
@@ -102,7 +114,12 @@ case "$cmd" in
   uninstall)
     [ "$(id -u)" = 0 ] || die "uninstall: run with sudo"
     [ -d "$installed" ] || { say "not installed"; exit 0; }
-    all_quiet || die "not now: nothing changed"
+    if ! all_quiet; then
+      [ -n "$later" ] || die "not now: nothing changed"
+      rm -rf "$installed"
+      say "taken out; something plays now, so macOS lets go of it when this Mac starts next"
+      exit 0
+    fi
     rm -rf "$installed"
     restart_sound_service || die "the sound service did not come back"
     all_quiet || say "WARNING: not as quiet as before (above)"
@@ -112,5 +129,5 @@ case "$cmd" in
     if [ -d "$installed" ]; then say "version $(version_of "$installed") installed"; else say "not installed"; fi
     look status || exit 1
     ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

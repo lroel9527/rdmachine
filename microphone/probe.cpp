@@ -76,14 +76,9 @@ std::string DefaultInput() {
 }
 // The applications that record from the microphone now.
 std::string Recorders() {
-  const AudioObjectID mic = Find(Device::kMicrophone);
   std::string who;
-  for (AudioObjectID p : ReadList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList)) {
-    UInt32 on = 0;
-    if (!Read(p, kAudioProcessPropertyIsRunningInput, &on) || !on) continue;
-    for (AudioObjectID d : ReadList(p, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput)) {
-      if (d == mic) who += (who.empty() ? "" : ", ") + ReadText(p, kAudioProcessPropertyBundleID);
-    }
+  for (const auto& r : rdm::microphone::Recorders(Find(Device::kMicrophone))) {
+    who += (who.empty() ? "" : ", ") + (r.bundle_id.empty() ? "process " + std::to_string(r.pid) : r.bundle_id);
   }
   return who;
 }
@@ -235,6 +230,6 @@ int main(int argc, char** argv) {
   if (what == "session") return Session();
   if (what == "status") return Status();
   if (what == "feed") return Feed(seconds > 0 ? seconds : 3);
-  std::fprintf(stderr, "usage: rdmachine-microphone-probe quiet [--silent] | session | status  | feed [SECONDS]\n");
+  std::fprintf(stderr, "usage: rdmachine-microphone-probe quiet [--silent] | session | status | feed [SECONDS]\n");
   return 64;
 }

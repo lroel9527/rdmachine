@@ -27,6 +27,7 @@
 #include "rdmachine/session/kept_desktop.h"
 #include "rdmachine/session/login_screen.h"
 #include "rdmachine/session/virtual_desktop.h"
+#include "rdmachine/session/virtual_microphone.h"
 
 namespace rdm {
 
@@ -85,6 +86,12 @@ struct MediaHostOptions {
   // Typing with the client's input method (docs/ime.md): the link to
   // RDMachine Input. Null: not offered (the login window, tests).
   std::shared_ptr<ImeBridge> ime;
+  // The client's microphone for this computer's applications
+  // (docs/microphone.md): given to a client that offers its own, unless the
+  // setting is off, the session is view-only or this is the login window.
+  // Null: never spoken of, as by an older server (tests).
+  std::shared_ptr<VirtualMicrophone> microphone;
+  bool take_microphone = true;
   // This process has a menu bar icon: it shows the input source the client
   // types with in a corner of it (docs/ime.md, 7.1.0; SetClientInputIcon).
   bool input_icon_badge = false;
@@ -121,6 +128,8 @@ struct MediaHostStatus {
   // "ready", or "in use" (the client types with it now).
   std::string ime;
   rda_audio_status audio_status{};
+  // The client's microphone (docs/microphone.md).
+  VirtualMicrophone::Status microphone;
   rda_host_stats stats{};         // cumulative; zero when not running
 };
 

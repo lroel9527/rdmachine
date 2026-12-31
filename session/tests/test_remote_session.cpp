@@ -14,9 +14,11 @@
 #include "fake_clipboard.h"
 #include "fake_pictures.h"
 #include "rdmachine/audio_control.h"
+#include "rdmachine/client_report.h"
 #include "rdmachine/control_server.h"
 #include "rdmachine/picture_mode.h"
 #include "rdmachine/session/remote_session.h"
+#include "rdmachine/session/shared_microphone.h"
 
 using namespace rdm;
 using namespace rdm::testing;
@@ -425,4 +427,141 @@ TEST_F(RemoteSessionTest, KeysDoNotWaitForTheMuteCheck) {
   EXPECT_LT(std::chrono::steady_clock::now() - t0, 300ms);
   EXPECT_TRUE(asking);
   slow = false;
+}
+
+// ---- the microphone ------------------------------------------------------------
+// (docs/microphone.md, 6; a computed signal: no test opens the real one)
+
+namespace {
+
+constexpr auto kOffer = kMicrophoneOfferMessageType;
+constexpr auto kState = kMicrophoneStateMessageType;
+std::string Is(MicrophoneState s) { return EncodeMicrophoneState(s); }
+
+}  // namespace
+
+TEST_F(RemoteSessionTest, TheMicrophoneIsOpenOnlyWhileAnApplicationOverThereRecords) {
+  auto& at = server_.place(0);
+  at.says = {{kState, Is(MicrophoneState::kAvailable)}};
+  auto o = Options();
+  auto mic = o.microphone = std::make_shared<SharedMicrophone>(nullptr, true);
+  o.microphone_offer = {true, ""};
+  auto s = Start(std::move(o));
+  ASSERT_TRUE(s);
+  ASSERT_TRUE(WaitFor([&] { return at.LastHeard(kOffer) == R"({"on":true})"; }));
+  ASSERT_TRUE(at.Say(kState, Is(MicrophoneState::kReady)));
+  ASSERT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kReady; }));
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(mic->status().state, 0);  // closed: nobody records
+  EXPECT_EQ(at.VoicePackets(), 0u);
+
+  for (int i = 0; i < 2; ++i) {
+    const uint64_t before = at.VoicePackets();
+    ASSERT_TRUE(at.Say(kState, Is(MicrophoneState::kRecording)));
+    EXPECT_TRUE(WaitFor([&] { return at.VoicePackets() >= before + 10; }, 2s));
+    EXPECT_EQ(mic->status().state, RDA_MICROPHONE_RUNNING);
+    ASSERT_TRUE(at.Say(kState, Is(MicrophoneState::kReady)));
+    EXPECT_TRUE(WaitFor([&] { return mic->status().state == 0; }, 1s));
+    std::this_thread::sleep_for(60ms);
+    const uint64_t after = at.VoicePackets();
+    std::this_thread::sleep_for(150ms);
+    EXPECT_EQ(at.VoicePackets(), after);
+  }
+  // How it went is in the server's log, in numbers.
+  ASSERT_TRUE(WaitFor([&] { return at.LastHeard(kClientReportMessageType).has_value(); }));
+  const auto r = DecodeClientReport(*at.LastHeard(kClientReportMessageType));
+  ASSERT_TRUE(r && r->microphone);
+  EXPECT_GE(r->microphone->packets, 10u);
+  EXPECT_GE(r->microphone->start_ms, 0);
+  EXPECT_NEAR(r->microphone->first_db, -23, 1);  // the test signal, 0.1 at its peak
+  EXPECT_TRUE(Told().empty());  // it is the session's own business
+}
+
+TEST_F(RemoteSessionTest, TheUserDecidesWhetherThereIsAMicrophone) {
+  auto& at = server_.place(0);
+  at.says = {{kState, Is(MicrophoneState::kAvailable)}};
+  auto o = Options();
+  auto mic = o.microphone = std::make_shared<SharedMicrophone>(nullptr, true);
+  auto s = Start(std::move(o));
+  ASSERT_TRUE(s);
+  std::this_thread::sleep_for(150ms);
+  EXPECT_FALSE(at.LastHeard(kOffer));  // off, and the server hears nothing of it
+  ASSERT_TRUE(at.Say(kState, Is(MicrophoneState::kRecording)));  // whatever it says
+  std::this_thread::sleep_for(150ms);
+  EXPECT_EQ(mic->status().state, 0);
+
+  s->SetMicrophone({true, "no_permission"});  // macOS would give silence
+  EXPECT_TRUE(WaitFor([&] { return at.LastHeard(kOffer) == R"({"on":true,"problem":"no_permission"})"; }));
+  std::this_thread::sleep_for(150ms);
+  EXPECT_EQ(mic->status().state, 0);
+  s->SetMicrophone({true, ""});
+  EXPECT_TRUE(WaitFor([&] { return at.VoicePackets() > 5; }));
+  s->SetMicrophone({false, ""});
+  EXPECT_TRUE(WaitFor([&] { return at.LastHeard(kOffer) == R"({"on":false})"; }));
+  EXPECT_TRUE(WaitFor([&] { return mic->status().state == 0; }));
+}
+
+TEST_F(RemoteSessionTest, TheMicrophoneMovesWithTheSession) {
+  server_.place(0).says = {{kState, Is(MicrophoneState::kRecording)}};
+  server_.place(1).says = {{kState, Is(MicrophoneState::kAvailable)}};
+  auto o = Options();
+  auto mic = o.microphone = std::make_shared<SharedMicrophone>(nullptr, true);
+  o.microphone_offer = {true, ""};
+  auto s = Start(std::move(o));
+  ASSERT_TRUE(s);
+  s->DeliverMessages();
+  ASSERT_TRUE(WaitFor([&] { return server_.place(0).VoicePackets() > 5; }));
+  Move();
+  EXPECT_TRUE(WaitFor([&] { return mic->status().state == 0; }));
+  EXPECT_TRUE(WaitFor([&] { return server_.place(1).LastHeard(kOffer) == R"({"on":true})"; }));
+  EXPECT_EQ(s->microphone_state(), MicrophoneState::kAvailable);
+  ASSERT_TRUE(server_.place(1).Say(kState, Is(MicrophoneState::kRecording)));
+  EXPECT_TRUE(WaitFor([&] { return server_.place(1).VoicePackets() > 5; }));
+  s->Close();
+  EXPECT_TRUE(WaitFor([&] { return mic->status().state == 0; }));
+}
+
+TEST_F(RemoteSessionTest, AnOlderServerIsToldAndNothingComesOfIt) {
+  server_.place(0).voice = false;
+  auto o = Options();
+  auto mic = o.microphone = std::make_shared<SharedMicrophone>(nullptr, true);
+  o.microphone_offer = {true, ""};
+  auto s = Start(std::move(o));
+  ASSERT_TRUE(s);
+  std::this_thread::sleep_for(200ms);
+  EXPECT_FALSE(s->microphone_state());
+  EXPECT_EQ(mic->status().state, 0);
+}
+
+TEST(SharedMicrophone, OneForAllAndClosedAfterTheLast) {
+  std::vector<std::string> log;
+  std::mutex mu;
+  std::atomic<int> a{0}, b{0};
+  auto count = [](std::atomic<int>& n) { return [&n](const float*, size_t frames, uint64_t) { n += static_cast<int>(frames); }; };
+  {
+    SharedMicrophone m([&](const std::string& l) { std::lock_guard g(mu); log.push_back(l); }, true);
+    EXPECT_EQ(m.status().state, 0);
+    m.Listen(&a, count(a));
+    m.Listen(&b, count(b));
+    EXPECT_TRUE(WaitFor([&] { return a > 4800 && b > 4800; }));
+    m.Leave(&a);
+    const int last = a;
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(a, last);  // not once more after Leave()
+    EXPECT_EQ(m.status().state, RDA_MICROPHONE_RUNNING);
+    m.SetCancelEcho(false);  // opened anew, and heard on
+    const int then = b;
+    EXPECT_TRUE(WaitFor([&] { return b > then + 9600; }));
+    m.Leave(&b);
+    EXPECT_TRUE(WaitFor([&] { return m.status().state == 0; }));
+    for (int i = 0; i < 30; ++i) {  // on and off at any pace
+      m.Listen(&a, count(a));
+      std::this_thread::sleep_for(std::chrono::milliseconds(i % 7));
+      m.Leave(&a);
+    }
+    m.Listen(&a, count(a));  // and it goes with whoever listens
+  }
+  std::lock_guard g(mu);
+  EXPECT_EQ(log.front(), "microphone: open, an application over there records");
+  EXPECT_NE(log[1].find("first sound after"), std::string::npos) << log[1];
 }

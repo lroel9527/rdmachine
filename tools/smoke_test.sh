@@ -10,7 +10,8 @@
 # The server runs standalone (never as an agent of a daemon installed on
 # this Mac) and sends the computed test sound (--audio-source=test, no
 # device); the client asks for sound and takes it on a null device: the
-# first connection must have received sound packets.
+# first connection must have received sound packets. The client's microphone is
+# a computed signal too, and this server takes none (its driver is not touched).
 #
 #   tools/smoke_test.sh BUILD_BIN_DIR
 set -euo pipefail
@@ -20,7 +21,7 @@ port=$((43000 + RANDOM % 2000))
 trap 'kill $server_pid 2>/dev/null || true; rm -rf "$dir"' EXIT
 
 pw="smoke-$RANDOM$RANDOM"
-"$bin/rdmachine-server" --standalone --port=$port --test-password="$pw" --view-only --headless --clipboard=off \
+"$bin/rdmachine-server" --standalone --port=$port --test-password="$pw" --view-only --headless --clipboard=off --microphone=off \
   --audio-source=test --config-dir="$dir/server" \
   >"$dir/server.log" 2>&1 &
 server_pid=$!
@@ -32,10 +33,11 @@ desktop=()
 if [ -n "${RDM_TEST_VIRTUAL_DESKTOP:-}" ]; then
   desktop=(--desktop=2880x1800@2 --resize-desktop=2048x1536@2)
 fi
-RDMACHINE_PASSWORD="$pw" "$bin/rdmachine-connect" 127.0.0.1:$port --accept-new-host --frames=30 --seconds=20 --audio --clipboard=off \
+RDMACHINE_PASSWORD="$pw" "$bin/rdmachine-connect" 127.0.0.1:$port --accept-new-host --frames=30 --seconds=20 --audio --clipboard=off --microphone=test \
   ${desktop[@]+"${desktop[@]}"} | tee "$dir/first.log"
 packets=$(sed -n 's/^sound: on, \([0-9]*\) packets.*/\1/p' "$dir/first.log")
 [ -n "$packets" ] && [ "$packets" -gt 0 ] || { echo "no sound arrived"; cat "$dir/server.log"; exit 1; }
+grep -q "^microphone: the server says off; 0 packets" "$dir/first.log" || { echo "the microphone was not refused"; exit 1; }
 if [ -n "${RDM_TEST_VIRTUAL_DESKTOP:-}" ]; then
   grep -q "desktop built: 2880x1800@2" "$dir/first.log" || { echo "no desktop was built"; cat "$dir/server.log"; exit 1; }
   grep -q "the picture is now 2048x1536$" "$dir/first.log" || { echo "the desktop was not resized"; exit 1; }

@@ -35,7 +35,7 @@ const char* VersionString();
 // (client_since), and a client that is older tells its user to update it. A
 // version that changes only the server leaves this alone: its clients would
 // be told to install what they have.
-inline constexpr const char* kClientChangedIn = "7.6.2";
+inline constexpr const char* kClientChangedIn = "7.7.0";
 // Whether version `a` ("7.6.1") came before `b`. No if either is not a version.
 bool OlderVersion(const std::string& a, const std::string& b);
 

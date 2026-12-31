@@ -19,6 +19,7 @@
 #include "fake_desktop.h"
 #include "rdmachine/control_server.h"
 #include "rdmachine/desktop.h"
+#include "fake_microphone.h"
 #include "rdmachine/audio_control.h"
 #include "rdmachine/picture_mode.h"
 #include "rdmachine/client_report.h"
@@ -922,4 +923,120 @@ TEST_F(MediaE2EAudio, AMutedOutputHereSendsNothing) {
   EXPECT_EQ(media_->Status().audio_status.state, RDA_AUDIO_STATE_PAUSED);
   s->SetAudioPaused(false);
   EXPECT_TRUE(WaitFor([&] { return media_->Status().audio_status.state != RDA_AUDIO_STATE_PAUSED; }, 5s));
+}
+
+// ---- the client's microphone (docs/microphone.md) ----------------------------
+
+namespace {
+
+// Applications over there record from a driver that is not there; the
+// client's microphone is a computed signal.
+class MediaE2EMicrophone : public MediaE2E {
+ protected:
+  void Configure(MediaHostOptions& mo) override {
+    mo.inject_input = true;  // or it is a session that only looks on; no test sends any
+    mo.type_login = false;
+    mo.login_screen = [] { return LoginScreenState{}; };
+    mo.log = [this](const std::string& line) {
+      std::lock_guard l(log_mu_);
+      log_ += line + "\n";
+    };
+    mo.microphone = std::make_shared<VirtualMicrophone>(driver_.Factory(), mo.log);
+  }
+  std::unique_ptr<RemoteSession> Connect(Frames* frames, bool view_only = false) {
+    auto o = Options(frames);
+    o.control.request.view_only = view_only;
+    o.microphone = mic_;
+    o.microphone_offer = {true, ""};
+    ConnectResult r;
+    auto s = RemoteSession::Start(std::move(o), &r);
+    EXPECT_TRUE(s) << r.error << ": " << r.detail;
+    if (s) s->DeliverMessages();
+    return s;
+  }
+  // The loudest tenth of a second that an application records in `time`.
+  double Hears(std::chrono::milliseconds time) {
+    double most = 0;
+    for (int i = 0; i < time.count() / 100; ++i) {
+      double sum = 0;
+      for (int k = 0; k < 10; ++k) {
+        for (float v : driver_.Hear(480)) sum += static_cast<double>(v) * v;
+        std::this_thread::sleep_for(10ms);
+      }
+      most = std::max(most, std::sqrt(sum / 4800));
+    }
+    return most;
+  }
+  void TearDown() override {  // before what they log to
+    server_.reset();
+    media_.reset();
+  }
+  std::string Log() {
+    std::lock_guard l(log_mu_);
+    return log_;
+  }
+
+  std::mutex log_mu_;
+  std::string log_;
+  rdm_test::FakeDriver driver_;
+  std::shared_ptr<SharedMicrophone> mic_ = std::make_shared<SharedMicrophone>(nullptr, true);
+};
+
+}  // namespace
+
+TEST_F(MediaE2EMicrophone, AnApplicationOnTheServerHearsTheClient) {
+  Frames frames;
+  auto s = Connect(&frames);
+  ASSERT_TRUE(s);
+  ASSERT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kReady; }));
+  EXPECT_TRUE(driver_.started);
+  EXPECT_EQ(mic_->status().state, 0);  // on demand
+  EXPECT_EQ(Hears(300ms), 0);
+
+  driver_.Record(true);
+  ASSERT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kRecording; }, 2s));
+  EXPECT_TRUE(WaitFor([&] { return mic_->status().state == RDA_MICROPHONE_RUNNING; }, 2s));
+  EXPECT_NEAR(Hears(3000ms), 0.0707, 0.01);  // rdaccel's test signal: tones of 0.1, with silence between
+  EXPECT_EQ(media_->Status().microphone.recorders, "Meeting");
+  EXPECT_GT(media_->Status().stats.voice_packets, 10u);
+
+  driver_.Record(false);
+  EXPECT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kReady; }, 4s));
+  EXPECT_TRUE(WaitFor([&] { return mic_->status().state == 0; }, 1s));
+  s->Close();
+  EXPECT_TRUE(WaitFor([&] { return !driver_.started; }));
+  const std::string log = Log();
+  for (const char* line : {"microphone: in use by Meeting", "microphone: the client is heard, ", "microphone: not in use any more",
+                           "client: its microphone was open for", "the client's microphone: ", "\"RDMachine 麦克风\" is gone"}) {
+    EXPECT_NE(log.find(line), std::string::npos) << line << "\n" << log;
+  }
+}
+
+TEST_F(MediaE2EMicrophone, ARecordingGoesOnAfterADrop) {
+  Frames frames;
+  auto s = Connect(&frames);
+  ASSERT_TRUE(s);
+  driver_.Record(true);
+  ASSERT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kRecording; }));
+  s->Close(/*coming_back=*/true);  // as a connection that was lost
+  ASSERT_TRUE(WaitFor([&] { return !media_->session_running(); }));
+  EXPECT_TRUE(WaitFor([&] { return mic_->status().state == 0; }));
+  EXPECT_TRUE(driver_.started);  // the application still has its microphone
+  EXPECT_EQ(Hears(300ms), 0);
+  s = Connect(&frames);
+  ASSERT_TRUE(s);
+  EXPECT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kRecording; }));
+  EXPECT_NEAR(Hears(3000ms), 0.0707, 0.01);
+  EXPECT_EQ(driver_.start_count, 1);
+}
+
+TEST_F(MediaE2EMicrophone, NoneForWhoeverOnlyLooksOn) {
+  Frames frames;
+  auto s = Connect(&frames, /*view_only=*/true);
+  ASSERT_TRUE(s);
+  EXPECT_TRUE(WaitFor([&] { return s->microphone_state() == MicrophoneState::kOff; }));
+  driver_.Record(true);
+  std::this_thread::sleep_for(300ms);
+  EXPECT_FALSE(driver_.started);
+  EXPECT_EQ(mic_->status().state, 0);
 }

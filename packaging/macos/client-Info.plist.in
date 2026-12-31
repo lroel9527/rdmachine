@@ -28,6 +28,8 @@
 	<string>@MIN_MACOS@</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>把这台 Mac 的麦克风给你正在远程使用的 Mac 用。只有那边有应用在录音时才打开。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSHumanReadableCopyright</key>

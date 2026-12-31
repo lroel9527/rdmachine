@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "rdmachine/audio_control.h"
+#include "rdmachine/client_report.h"
 #include "rdmachine/picture_mode.h"
 #include "rdmachine/server_session.h"  // ExtraDisplaySecrets
 #include "rdmachine/session/viewer.h"
@@ -65,6 +66,7 @@ struct RemoteSession::Picture {
   Picture(const Picture&) = delete;
   Picture& operator=(const Picture&) = delete;
   ~Picture() {
+    if (listening) session->options_.microphone->Leave(this);  // before its viewer goes
     StopClipboard();
     for (rda_viewer* v : extras) {
       if (v) rda_viewer_destroy(v);
@@ -91,6 +93,13 @@ struct RemoteSession::Picture {
   std::vector<rda_viewer*> extras;     // by extra display; null: not connected
   // What the server was told on this connection (at first nothing is paused).
   bool sound_paused = false, picture_paused = false;
+  MicrophoneOffer microphone_offered;
+  // What it said of the microphone, and whether ours goes to it (both under
+  // the session's mu_).
+  std::optional<MicrophoneState> microphone;
+  bool listening = false;
+  std::chrono::steady_clock::time_point listening_since{};
+  uint64_t voice_packets = 0;  // when it began
   // Its messages to the application: they go straight on once `open`, and
   // wait until then (under gate_mu_).
   std::atomic<bool> open{false};
@@ -145,6 +154,15 @@ void RemoteSession::OnMessage(void* user, uint32_t type, const uint8_t* payload,
   auto* p = static_cast<Picture*>(user);
   if (ClipboardSync::IsClipboardMessage(type) && p->clipboard) {
     p->clipboard->OnMessage(type, payload, n);
+    return;
+  }
+  if (type == kMicrophoneStateMessageType) {
+    if (const auto state = DecodeMicrophoneState(std::string(reinterpret_cast<const char*>(payload), n))) {
+      RemoteSession* const s = p->session;
+      std::lock_guard lock(s->mu_);
+      p->microphone = state;
+      if (p == s->picture_.get()) s->FollowMicrophone();
+    }
     return;
   }
   const auto& app = p->session->options_.viewer;
@@ -219,6 +237,7 @@ std::unique_ptr<RemoteSession::Picture> RemoteSession::Connect(const SessionRead
 
   rda_viewer_config vc = ViewerConfig(p.get());
   vc.audio = ready.audio ? 1 : 0;  // the main picture only
+  vc.voice = options_.microphone ? 1 : 0;
   if (CreateSessionViewer(MediaHostAddress(), ready, vc, &p->viewer, error) != RDA_OK) return nullptr;
   const rda_state st = WaitConnected(p->viewer);
   if (st != RDA_STATE_CONNECTED) {
@@ -247,7 +266,9 @@ void RemoteSession::Use(std::unique_ptr<Picture> picture, const SessionReady& re
     std::lock_guard lock(mu_);
     picture_ = std::move(picture);
     session_ = ready;
+    SetVoiceBitrate();
     SayPauses();
+    FollowMicrophone();  // (its word may have come already)
   }
   if (ready.audio) CheckOutputMuted();
 }
@@ -276,6 +297,8 @@ std::unique_ptr<RemoteSession> RemoteSession::Start(Options options, ConnectResu
 
   std::unique_ptr<RemoteSession> s(new RemoteSession());
   s->options_ = std::move(options);
+  s->microphone_offer_ = s->options_.microphone_offer;
+  s->text_mode_ = s->options_.control.request.text_mode;
   // How long the picture's connection gets: on a far link (a 500 ms round
   // trip) its handshake alone takes seconds, so it grows with what logging
   // in took (a few round trips), up to 15 s.
@@ -309,6 +332,11 @@ rda_status RemoteSession::SendInput(const rda_input_event& ev) {
 
 rda_status RemoteSession::SendMessage(uint32_t type, const uint8_t* payload, size_t n) {
   std::lock_guard lock(mu_);
+  if (type == kPictureModeMessageType) {
+    // The data saver's voice goes with it, as the server's sound does.
+    if (const auto m = DecodePictureMode(std::string(reinterpret_cast<const char*>(payload), n))) text_mode_ = m->text_mode;
+    SetVoiceBitrate();
+  }
   return picture_ ? rda_viewer_send_message(picture_->viewer, type, payload, n) : RDA_ERR_CLOSED;
 }
 
@@ -351,6 +379,81 @@ void RemoteSession::SayPauses() {
       SendTo(picture_->viewer, kPictureControlMessageType, EncodePictureControl({picture_paused_})) == RDA_OK) {
     picture_->picture_paused = picture_paused_;
   }
+  if (const MicrophoneOffer offer = OfferLocked();
+      offer != picture_->microphone_offered &&
+      SendTo(picture_->viewer, kMicrophoneOfferMessageType, EncodeMicrophoneOffer(offer)) == RDA_OK) {
+    picture_->microphone_offered = offer;
+  }
+}
+
+MicrophoneOffer RemoteSession::OfferLocked() const {
+  if (!options_.microphone || !microphone_offer_.on) return {};
+  return {true, microphone_offer_.problem.empty() ? microphone_fault_ : microphone_offer_.problem};
+}
+
+void RemoteSession::SetMicrophone(const MicrophoneOffer& offer) {
+  std::lock_guard lock(mu_);
+  microphone_offer_ = offer;
+  SayPauses();
+  FollowMicrophone();
+}
+
+std::optional<MicrophoneState> RemoteSession::microphone_state() const {
+  std::lock_guard lock(mu_);
+  return picture_ ? picture_->microphone : std::nullopt;
+}
+
+std::string RemoteSession::microphone_problem() const {
+  std::lock_guard lock(mu_);
+  return OfferLocked().problem;
+}
+
+void RemoteSession::SetVoiceBitrate() {
+  if (picture_) rda_viewer_set_voice_bitrate(picture_->viewer, text_mode_ ? 24'000 : 32'000);
+}
+
+void RemoteSession::FollowMicrophone() {
+  if (!picture_ || !options_.microphone) return;
+  Picture& p = *picture_;
+  const bool wanted = microphone_offer_.on && microphone_offer_.problem.empty() && p.microphone == MicrophoneState::kRecording;
+  if (wanted == p.listening) return;
+  p.listening = wanted;
+  rda_viewer_stats st{};
+  st.struct_size = sizeof(st);
+  if (rda_viewer_get_stats(p.viewer, &st) != RDA_OK) st = rda_viewer_stats{};
+  if (wanted) {
+    p.listening_since = std::chrono::steady_clock::now();
+    p.voice_packets = st.voice_packets;
+    options_.microphone->Listen(&p, [viewer = p.viewer](const float* mono, size_t frames, uint64_t t) {
+      rda_viewer_submit_voice(viewer, mono, frames, t);
+    });
+    return;
+  }
+  const rda_microphone_status m = options_.microphone->status();  // while it is still open
+  options_.microphone->Leave(&p);
+  rda_viewer_end_voice(p.viewer);
+  // How it went, for the server's log: nobody looks at the one here.
+  ClientReport r;
+  ClientReport::Microphone& how = r.microphone.emplace();
+  how.seconds = static_cast<double>(MsSince(p.listening_since)) / 1000.0;
+  how.packets = st.voice_packets - p.voice_packets;
+  how.problem = OfferLocked().problem;
+  how.start_ms = m.state ? m.start_ms : -1;
+  how.cancel_ms = m.cancels_echo ? m.cancel_start_ms : -1;
+  how.first_db = m.first_level_db;
+  how.after_db = m.level_db;
+  SendTo(p.viewer, kClientReportMessageType, EncodeClientReport(r));
+}
+
+// Whether it gives anything, about once a second while it is open.
+void RemoteSession::CheckMicrophone() {
+  const rda_microphone_status m = options_.microphone->status();
+  std::lock_guard lock(mu_);
+  if (!picture_ || !picture_->listening || m.state == 0) return;
+  const char* fault = m.state == RDA_MICROPHONE_NO_DEVICE ? "no_device" : m.state == RDA_MICROPHONE_FAILED ? "failed" : "";
+  if (microphone_fault_ == fault) return;
+  microphone_fault_ = fault;
+  SayPauses();
 }
 
 void RemoteSession::SetAudioPaused(bool paused) {
@@ -449,6 +552,7 @@ void RemoteSession::KeepAlive() {
     if (now >= next_mute_check) {
       next_mute_check = now + std::chrono::seconds(1);
       if (session().audio && !moving) CheckOutputMuted();
+      if (options_.microphone) CheckMicrophone();
     }
     switch (r.status) {
       case MessageChannel::Received::kMessage:

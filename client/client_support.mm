@@ -1,5 +1,7 @@
 #include "client_support.h"
 
+#import <AVFoundation/AVFoundation.h>
+
 namespace rdmclient {
 
 
@@ -44,6 +46,45 @@ NSString* const kPlaySoundChanged = @"RDMPlaySoundChanged";
 bool PlaySound() {
   NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
   return [d objectForKey:kPlaySoundKey] ? [d boolForKey:kPlaySoundKey] : true;
+}
+
+// View > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md): off unless the
+// user turns it on; remembered. 消除回声: on unless turned off.
+NSString* const kShareMicrophoneKey = @"ShareMicrophone";
+NSString* const kCancelEchoKey = @"MicrophoneCancelEcho";
+NSString* const kMicrophoneChanged = @"RDMMicrophoneChanged";
+
+bool ShareMicrophone() { return [NSUserDefaults.standardUserDefaults boolForKey:kShareMicrophoneKey]; }
+
+bool CancelEcho() {
+  NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+  return [d objectForKey:kCancelEchoKey] ? [d boolForKey:kCancelEchoKey] : true;
+}
+
+std::shared_ptr<rdm::SharedMicrophone> TheMicrophone() {
+  // Never destroyed: the end of the process closes it.
+  static auto& microphone = *new std::shared_ptr<rdm::SharedMicrophone>([] {
+    auto m = std::make_shared<rdm::SharedMicrophone>([](const std::string& line) { NSLog(@"%s", line.c_str()); });
+    m->SetCancelEcho(CancelEcho());
+    return m;
+  }());
+  return microphone;
+}
+
+rdm::MicrophoneOffer MicrophoneOfferNow() {
+  if (!ShareMicrophone()) return {};
+  // Without the permission macOS gives silence, not an error.
+  const bool allowed = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+  return {true, allowed ? "" : "no_permission"};
+}
+
+void AskForMicrophone(void (^then)(bool allowed)) {
+  [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                           completionHandler:^(BOOL granted) {
+                             dispatch_async(dispatch_get_main_queue(), ^{
+                               then(granted);
+                             });
+                           }];
 }
 
 // View > Observe Only (as Screen Sharing's observe mode): watch, send no
@@ -209,9 +250,10 @@ bool StatsShown() {
 }
 
 // Fields added after people had made their pick, each on by default: 6.0's
-// traffic total, and 7.2.4's way the 1x picture is enlarged (until then shown
-// whatever the pick). Each comes on once; turning it off sticks.
-static NSArray<NSString*>* LateStatsFields() { return @[ @"traffic", @"upscale" ]; }
+// traffic total, 7.2.4's way the 1x picture is enlarged (until then shown
+// whatever the pick), and 7.7.0's microphone. Each comes on once; turning it
+// off sticks.
+static NSArray<NSString*>* LateStatsFields() { return @[ @"traffic", @"upscale", @"microphone" ]; }
 
 NSSet<NSString*>* StatsFieldsOn() {
   NSUserDefaults* d = NSUserDefaults.standardUserDefaults;

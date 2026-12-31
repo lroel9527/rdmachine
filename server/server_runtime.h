@@ -26,6 +26,7 @@ struct SettingsOverrides {
   std::optional<int32_t> bitrate_kbps;
   std::optional<bool> send_audio;
   std::optional<bool> mute_local_audio;
+  std::optional<bool> take_microphone;
 
   ServerSettings Apply(ServerSettings s) const;
   std::string Describe() const;  // "--port, --fps"; empty if none
@@ -103,6 +104,7 @@ class ServerRuntime {
   ServerSettings saved_;
   std::shared_ptr<Clipboard> clipboard_;
   std::shared_ptr<ImeBridge> ime_;  // the media host's link to RDMachine Input
+  std::shared_ptr<VirtualMicrophone> microphone_;
   std::unique_ptr<MediaHost> media_;
   std::unique_ptr<ControlServer> server_;  // standalone
   std::unique_ptr<AgentHost> agent_;       // agent mode

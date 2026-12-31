@@ -4,8 +4,10 @@
 // function that starts a device for whoever feeds the microphone: it starts
 // nothing but these two, so nothing that goes in can come out of a speaker.
 #include <CoreAudio/CoreAudio.h>
+#include <sys/types.h>
 
 #include <string>
+#include <vector>
 
 namespace rdm::microphone {
 
@@ -19,6 +21,17 @@ AudioObjectID Find(Device which);
 // direction it has, and the feed hidden (macOS never makes a hidden device
 // anybody's default). False with *why.
 bool IsOurs(AudioObjectID id, Device which, std::string* why);
+
+// Whether some process records from the microphone. (Feeding it is no
+// recording.) Listeners are told of it by kAudioDevicePropertyDeviceIsRunningSomewhere.
+bool IsRecorded(AudioObjectID microphone);
+
+// The processes that do. They follow IsRecorded some hundredths of a second later.
+struct Recorder {
+  pid_t pid = 0;
+  std::string bundle_id;  // may be empty
+};
+std::vector<Recorder> Recorders(AudioObjectID microphone);
 
 // Finds the device, makes sure of it and starts `proc` on it. There is no
 // other device to fall back to: kAudioObjectUnknown with *why instead.

@@ -3,7 +3,8 @@
 //   rdmachine-server [--port=4100] [--bind=ADDR]
 //                    [--view-only] [--pam-service=NAME] [--config-dir=DIR]
 //                    [--fps=N] [--bitrate-kbps=N] [--clipboard=MODE]
-//                    [--audio=on|off] [--mute-local=on|off] [--headless]
+//                    [--audio=on|off] [--mute-local=on|off]
+//                    [--microphone=on|off] [--headless]
 //                    [--fingerprint] [--version] [--standalone]
 //   rdmachine-server --daemon [--port=N] [--config-dir=DIR]   (root, launchd)
 //   rdmachine-server --login-window                            (root, launchd)
@@ -41,6 +42,9 @@
 // --audio sends this computer's sound to a client that asks for it (on by
 // default), --mute-local keeps this computer silent meanwhile (on by
 // default; only while the sound really goes to a client).
+//
+// --microphone gives the client's microphone, when it offers it, to the
+// applications on this computer (on by default; docs/microphone.md).
 //
 // It needs three permissions for the program that runs this: Screen
 // Recording (capture), Accessibility (input; without it sessions are
@@ -117,7 +121,7 @@ int Usage() {
                "usage: rdmachine-server [--port=4100] [--bind=ADDR]\n"
                "                        [--view-only] [--pam-service=NAME] [--config-dir=DIR]\n"
                "                        [--fps=N] [--bitrate-kbps=N] [--clipboard=both|send|receive|off]\n"
-               "                        [--audio=on|off] [--mute-local=on|off]\n"
+               "                        [--audio=on|off] [--mute-local=on|off] [--microphone=on|off]\n"
                "                        [--headless] [--fingerprint] [--version] [--standalone]\n"
                "       rdmachine-server --daemon [--port=N] [--config-dir=DIR]\n"
                "       rdmachine-server --login-window\n");
@@ -295,6 +299,9 @@ int main(int argc, char** argv) {
     } else if (Flag(a, "--mute-local", &v)) {
       if (v != "on" && v != "off") return Usage();
       ov.mute_local_audio = v == "on";
+    } else if (Flag(a, "--microphone", &v)) {
+      if (v != "on" && v != "off") return Usage();
+      ov.take_microphone = v == "on";
     } else if (Flag(a, "--audio-source", &v)) {
       // Hidden, for the automatic tests: a computed test signal that
       // touches no device.

@@ -37,6 +37,7 @@ bool LoadServerSettings(const std::string& config_dir, ServerSettings* out, std:
   num("bitrate_kbps", 0, 1'000'000, &out->bitrate_kbps);
   flag("send_audio", &out->send_audio);
   flag("mute_local_audio", &out->mute_local_audio);
+  flag("take_microphone", &out->take_microphone);
   return true;
 }
 
@@ -50,6 +51,7 @@ bool SaveServerSettings(const std::string& config_dir, const ServerSettings& s, 
       {"bitrate_kbps", s.bitrate_kbps},
       {"send_audio", s.send_audio},
       {"mute_local_audio", s.mute_local_audio},
+      {"take_microphone", s.take_microphone},
   };
   return WritePrivateFile(ServerSettingsPath(config_dir), j.dump(2) + "\n", error);
 }

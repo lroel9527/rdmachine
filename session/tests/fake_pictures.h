@@ -57,6 +57,7 @@ class PictureServer : public ServerDelegate {
     std::vector<Message> says;                 // at once, when the viewer is let in
     std::chrono::milliseconds start_takes{0};  // building a desktop, say
     bool audio = false;                        // session_ready.audio (nothing is ever sent)
+    bool voice = true;                         // takes the client's microphone, as a server from 7.7.0 on
     bool silent = false;                       // its picture port answers nobody
     bool extra_display = false;                // it has one, which stays there when the session has left
 
@@ -73,6 +74,15 @@ class PictureServer : public ServerDelegate {
         if (it->first == type) return it->second;
       }
       return std::nullopt;
+    }
+    // Packets of the client's voice that came (counted as they are read).
+    uint64_t VoicePackets() {
+      std::lock_guard l(host_mu);
+      float mono[480];
+      if (host) rda_host_read_voice(host, mono, 480);
+      rda_host_stats s{};
+      s.struct_size = sizeof(s);
+      return host && rda_host_get_stats(host, &s) == RDA_OK ? s.voice_packets : 0;
     }
     bool Say(uint32_t type, const std::string& payload) {
       std::lock_guard l(host_mu);
@@ -149,6 +159,7 @@ class PictureServer : public ServerDelegate {
     rda_host_config_default(&c);
     c.encryption_key = secrets.key.data();
     c.keep_serving = 0;
+    c.voice = p.voice ? 1 : 0;
     c.user = &p;
     c.on_auth = [](void* u, const uint8_t* token, size_t n) {
       return n == kAuthTokenBytes && std::memcmp(token, static_cast<Place*>(u)->token.data(), n) == 0 ? 1 : 0;

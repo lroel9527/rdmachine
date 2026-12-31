@@ -7,6 +7,7 @@ add_executable(rdm_session_tests
   test_media_e2e.cpp
   test_daemon.cpp
   test_daemon_e2e.cpp
+  test_virtual_microphone.cpp
   test_ime_bridge.cpp test_ime_state_tracker.cpp test_ime_key_judge.cpp test_input_icon_cache.cpp)
 # The real NSPasteboard; needs a logged-in session (a pasteboard server).
 # The real virtual display (RDM_TEST_VIRTUAL_DESKTOP=1: it rearranges the displays).
@@ -23,6 +24,7 @@ include(GoogleTest)
 # ScreenCaptureKit streams starting at once can hang on macOS) and the Mac
 # clipboard tests share the system pasteboard.
 # The sound player never opens an output device in a test (rdaccel's null
-# device, forced by the variable whatever a test asks for; docs/audio.md).
+# device, forced by the variable whatever a test asks for; docs/audio.md), and
+# no test opens a microphone (docs/microphone.md, M5).
 gtest_discover_tests(rdm_session_tests DISCOVERY_TIMEOUT 30 PROPERTIES RESOURCE_LOCK rdm_screen_and_pasteboard
-                     ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1")
+                     ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1;RDACCEL_AUDIO_NULL_INPUT=1")

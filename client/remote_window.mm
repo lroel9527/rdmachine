@@ -418,6 +418,11 @@ static NSString* PlainString(id s) { return [s isKindOfClass:NSAttributedString.
   // What the server's log hears of this session (report_book.h). The extra
   // displays' pictures count with the main window's. Main thread, but for _came.
   ReportBook _book;
+  // The voice sent up to the overlay's last line, when that was, and how much
+  // went out until then.
+  uint64_t _voiceBytes;
+  int64_t _voiceAt;
+  double _voiceKbps;
   std::shared_ptr<std::atomic<uint64_t>> _came;  // pictures from the network; decode threads count
   uint64_t _cameBefore;                          // ... in this window's earlier sessions
   uint64_t _shownCame;                           // when the one on screen came
@@ -960,6 +965,13 @@ static constexpr NSTimeInterval kHiddenFor = 2;
                                              name:kPlaySoundChanged
                                            object:nil];
   if (!PlaySound()) _session->SetAudioPaused(true);  // turned off while connecting
+  [NSNotificationCenter.defaultCenter addObserver:self
+                                         selector:@selector(microphoneChanged)
+                                             name:kMicrophoneChanged
+                                           object:nil];
+  _voiceBytes = 0;
+  _voiceKbps = 0;
+  [self microphoneChanged];
   [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(observeChanged) name:kObserveChanged object:nil];
   [self sendInputSource:YES];
   // A server older than 6.2.0 never says whether it takes this Mac's input
@@ -1035,6 +1047,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   [NSNotificationCenter.defaultCenter removeObserver:self name:kSyncKeyboardLanguageChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kTextModeChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kPlaySoundChanged object:nil];
+  [NSNotificationCenter.defaultCenter removeObserver:self name:kMicrophoneChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kObserveChanged object:nil];
   [NSNotificationCenter.defaultCenter removeObserver:self name:kUseLocalInputMethodChanged object:nil];
   if (_extraIndex < 0) _ime->Reset();
@@ -1365,6 +1378,11 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   if (_session) _session->SetAudioPaused(!PlaySound());
 }
 
+// Main thread. The microphone's setting or macOS's permission may have changed.
+- (void)microphoneChanged {
+  if (_session) _session->SetMicrophone(MicrophoneOfferNow());
+}
+
 // Main thread. View > Observe Only changed. Starting to observe: let go of
 // what is held (the server would keep it down). Controlling again: the
 // server hears this Mac's input source again.
@@ -1403,6 +1421,23 @@ static constexpr NSTimeInterval kHiddenFor = 2;
                                     vs.audio_buffer_ms, lost];
 }
 
+// The overlay's microphone line (docs/microphone.md, 2).
+- (NSString*)microphoneLine {
+  rda_viewer_stats vs{};
+  vs.struct_size = sizeof(vs);
+  if (_session->ViewerStats(&vs) != RDA_OK) vs = rda_viewer_stats{};
+  const int64_t now = NowMs();
+  if (now - _voiceAt >= 900) {  // about once a second, not with every resize
+    const double s = static_cast<double>(now - _voiceAt) / 1000;
+    // (a session that moved counts from 0 again)
+    const uint64_t more = vs.voice_bytes >= _voiceBytes ? vs.voice_bytes - _voiceBytes : vs.voice_bytes;
+    _voiceKbps = _voiceAt > 0 ? static_cast<double>(more) * 8 / 1000 / s : 0;
+    _voiceBytes = vs.voice_bytes;
+    _voiceAt = now;
+  }
+  return NS(rdm::MicrophoneLine(_session->microphone_state(), _session->microphone_problem(), _voiceKbps));
+}
+
 - (void)syncSettingChanged:(NSNotification*)note {
   _sentInputSource.clear();
   [self sendInputSource:YES];
@@ -1422,6 +1457,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   }
   // It may have been switched while another window was in front.
   [self sendInputSource:NO];
+  [self microphoneChanged];  // the user may come from System Settings
 }
 
 - (void)windowDidResignKey:(NSNotification*)note {
@@ -1489,6 +1525,7 @@ static constexpr NSTimeInterval kHiddenFor = 2;
   add(@"input", r.input_source.empty() ? @"输入法 –" : NS(r.input_source));
   add(@"response", _responseMs < 0 ? @"操作到画面 –" : [NSString stringWithFormat:@"操作到画面 %.0f ms", _responseMs]);
   if ([on containsObject:@"audio"]) [lines addObject:[self audioLine:r]];
+  if (_session && ShareMicrophone() && [on containsObject:@"microphone"]) [lines addObject:[self microphoneLine]];
   if (lines.count == 0) {
     _statsLayer.hidden = YES;
     return;

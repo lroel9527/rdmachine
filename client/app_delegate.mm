@@ -1040,6 +1040,13 @@ static NSTextField* Label(NSString* text, NSRect frame) {
                                                           : @"全屏时系统快捷键发给对方";
   } else if (item.action == @selector(togglePlaySound:)) {
     item.state = PlaySound() ? NSControlStateValueOn : NSControlStateValueOff;
+  } else if (item.action == @selector(toggleShareMicrophone:)) {
+    item.state = ShareMicrophone() ? NSControlStateValueOn : NSControlStateValueOff;
+    item.title = ShareMicrophone() && !MicrophoneOfferNow().problem.empty() ? @"让远程电脑使用这台 Mac 的麦克风（还没有麦克风权限）"
+                                                                           : @"让远程电脑使用这台 Mac 的麦克风";
+  } else if (item.action == @selector(toggleCancelEcho:)) {
+    item.state = CancelEcho() ? NSControlStateValueOn : NSControlStateValueOff;
+    return ShareMicrophone();
   } else if (item.action == @selector(toggleObserveOnly:)) {
     item.state = gObserveOnly ? NSControlStateValueOn : NSControlStateValueOff;
   } else if (item.action == @selector(toggleTextMode:)) {
@@ -1066,6 +1073,41 @@ static NSTextField* Label(NSString* text, NSRect frame) {
 - (void)togglePlaySound:(NSMenuItem*)item {
   [NSUserDefaults.standardUserDefaults setBool:!PlaySound() forKey:kPlaySoundKey];
   [NSNotificationCenter.defaultCenter postNotificationName:kPlaySoundChanged object:nil];
+}
+
+// The microphone itself is opened only while an application over there
+// records (rdm::RemoteSession); this says whether it may be.
+- (void)toggleShareMicrophone:(NSMenuItem*)item {
+  if (ShareMicrophone() && MicrophoneOfferNow().problem.empty()) {
+    [self shareMicrophone:NO];
+    return;
+  }
+  __weak AppDelegate* weakSelf = self;
+  AskForMicrophone(^(bool allowed) {
+    [weakSelf shareMicrophone:allowed];
+    if (!allowed) [weakSelf explainMicrophonePermission];
+  });
+}
+
+- (void)shareMicrophone:(BOOL)on {
+  [NSUserDefaults.standardUserDefaults setBool:on forKey:kShareMicrophoneKey];
+  [NSNotificationCenter.defaultCenter postNotificationName:kMicrophoneChanged object:nil];
+}
+
+- (void)explainMicrophonePermission {
+  NSAlert* a = [[NSAlert alloc] init];
+  a.messageText = @"RDMachine 还不能用这台 Mac 的麦克风";
+  a.informativeText = @"请在“系统设置 → 隐私与安全性 → 麦克风”里打开 RDMachine，然后再选一次“让远程电脑使用这台 Mac 的麦克风”。";
+  [a addButtonWithTitle:@"打开系统设置"];
+  [a addButtonWithTitle:@"以后再说"];
+  if ([a runModal] != NSAlertFirstButtonReturn) return;
+  [NSWorkspace.sharedWorkspace
+      openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+}
+
+- (void)toggleCancelEcho:(NSMenuItem*)item {
+  [NSUserDefaults.standardUserDefaults setBool:!CancelEcho() forKey:kCancelEchoKey];
+  TheMicrophone()->SetCancelEcho(CancelEcho());
 }
 
 - (void)toggleTextModeStandardResolution:(NSMenuItem*)item {
@@ -1369,6 +1411,16 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   NSMenuItem* sound = [view addItemWithTitle:@"播放远程电脑的声音" action:@selector(togglePlaySound:) keyEquivalent:@""];
   sound.target = self;
   sound.toolTip = @"那台 Mac 放的声音在这里播放（那台 Mac 自己默认不出声）。关掉后这次连接不再传声音，以后的连接也不要声音。";
+  NSMenuItem* microphone = [view addItemWithTitle:@"让远程电脑使用这台 Mac 的麦克风"
+                                           action:@selector(toggleShareMicrophone:)
+                                    keyEquivalent:@""];
+  microphone.target = self;
+  microphone.toolTip = @"那台 Mac 上的应用可以选“RDMachine 麦克风”，录到你在这边说的话。"
+                       @"那边真的在录音时，这台 Mac 的麦克风才打开（菜单栏有橙色圆点），录完就关。需要被控端 7.7 以上。";
+  NSMenuItem* echo = [view addItemWithTitle:@"消除回声" action:@selector(toggleCancelEcho:) keyEquivalent:@""];
+  echo.target = self;
+  echo.indentationLevel = 1;
+  echo.toolTip = @"把这台 Mac 正在放的声音从麦克风里去掉，免得对方听到自己。戴着耳机时可以关掉，你的声音更原样。";
   [view addItem:NSMenuItem.separatorItem];
   [view addItemWithTitle:@"按分组显示电脑" action:@selector(toggleGrouped:) keyEquivalent:@""].target = self;
   [view addItem:NSMenuItem.separatorItem];
@@ -1558,6 +1610,14 @@ static NSTextField* Label(NSString* text, NSRect frame) {
   opts.control.request.text_mode = TextMode();
   // The server's sound, played on this Mac's default output (docs/audio.md).
   opts.audio = PlaySound();
+  // This Mac's microphone for the applications over there (docs/microphone.md).
+  opts.microphone = TheMicrophone();
+  opts.microphone_offer = MicrophoneOfferNow();
+  if (ShareMicrophone()) {  // macOS asks if it never has (the permission was reset)
+    AskForMicrophone(^(bool) {
+      [NSNotificationCenter.defaultCenter postNotificationName:kMicrophoneChanged object:nil];
+    });
+  }
   // Full screen with more than one screen here: an extended desktop, a
   // server display for each screen.
   const BOOL fullScreen = reuse ? [remote wantsFullScreen] : [NSUserDefaults.standardUserDefaults boolForKey:kRemoteFullScreenKey];

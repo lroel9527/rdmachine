@@ -72,9 +72,17 @@ if [ "$do_build" = 1 ]; then
   cmake --build "$build_dir" -j "$(sysctl -n hw.ncpu)"
 fi
 bin="$build_dir/bin"
-for b in rdmachine-server rdmachine-client rdmachine-connect rdmachine-files-ext rdmachine-ime; do
+for b in rdmachine-server rdmachine-client rdmachine-connect rdmachine-files-ext rdmachine-ime \
+         rdmachine-microphone rdmachine-microphone-probe; do
   [ -x "$bin/$b" ] || { echo "$bin/$b not found: build first, or pass --build" >&2; exit 1; }
 done
+# Nothing that is installed on the server can make a sound (docs/microphone.md,
+# 1.1); the microphone's driver has a stricter check of its own
+# (make-microphone-driver.sh).
+"$pkg/check-silent-server.sh" "$bin/rdmachine-server" 2
+"$pkg/check-silent-server.sh" "$bin/rdmachine-microphone-probe" 1
+"$pkg/check-silent-server.sh" "$bin/rdmachine-ime" 0
+"$pkg/check-silent-server.sh" "$bin/rdmachine-files-ext" 0
 
 sign_args=(--force --sign "$identity" --timestamp=none)
 [ -n "$keychain" ] && sign_args+=(--keychain "$keychain")
@@ -139,6 +147,14 @@ sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build_no/" -e "s/@MIN_MACOS@/$min_
 printf 'APPL????' >"$ime/Contents/PkgInfo"
 plutil -lint -s "$ime/Contents/Info.plist"
 codesign "${sign_args[@]}" "$ime"
+# The microphone's driver (docs/microphone.md, 11), signed on its own as well;
+# rdmachine-service install has rdmachine-microphone put it in its place.
+res="$out/RDMachine Server.app/Contents/Resources"
+KEYCHAIN="$keychain" "$pkg/make-microphone-driver.sh" "$bin" "$res" "$identity"
+ditto "$bin/rdmachine-microphone-probe" "$res/rdmachine-microphone-probe"
+strip -x "$res/rdmachine-microphone-probe"
+codesign "${sign_args[@]}" --identifier org.rdmachine.microphone.probe "$res/rdmachine-microphone-probe"
+install -m 755 "$pkg/rdmachine-microphone" "$res/rdmachine-microphone"
 codesign "${sign_args[@]}" "$out/RDMachine Server.app"
 codesign --verify --strict --verbose=1 "$out/RDMachine Server.app"
 

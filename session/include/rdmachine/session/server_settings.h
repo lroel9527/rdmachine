@@ -22,6 +22,9 @@ struct ServerSettings {
   // really goes to a client).
   bool send_audio = true;
   bool mute_local_audio = true;
+  // Give the client's microphone, when it offers it, to the applications on
+  // this computer (docs/microphone.md).
+  bool take_microphone = true;
 
   bool operator==(const ServerSettings&) const = default;
 };

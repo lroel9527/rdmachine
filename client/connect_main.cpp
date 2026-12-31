@@ -7,6 +7,7 @@
 //                     [--save-frame=PATH.bmp] [--send-input-source=JSON]
 //                     [--desktop=WxH[@SCALE]] [--resize-desktop=WxH[@SCALE]] [--move=X,Y]
 //                     [--text-mode] [--set-text-mode=on|off] [--copy-files=PATH[,PATH...]] [--audio]
+//                     [--microphone=test]
 //                     [--ime-sources=ID[,ID...]]
 //
 // The password comes from $RDMACHINE_PASSWORD, or is asked on the terminal.
@@ -18,6 +19,9 @@
 // --audio asks for the server's sound and takes it on a null device: read in
 // real time and thrown away, never played (this tool opens no output
 // device); the sound's figures are printed at the end.
+// --microphone=test offers the server a microphone, as the application does:
+// a computed signal, sent while something over there records from "RDMachine
+// 麦克风" (docs/microphone.md). This tool never opens a real one.
 // --copy-files=PATH[,PATH...] "copies" these files and folders on the client
 // a second after connecting, on a clipboard of its own (not the system's):
 // for testing a server pasting them in Finder (docs/file-paste.md). Use
@@ -166,7 +170,7 @@ int Usage() {
                "                         [--view-only] [--display=N] [--frames=N] [--seconds=N]\n"
                "                         [--known-hosts=PATH] [--clipboard=both|send|receive|off] [--click=X,Y] [--save-frame=PATH] [--send-input-source=JSON]\n"
                "                         [--desktop=WxH[@SCALE]] [--resize-desktop=WxH[@SCALE]] [--move=X,Y]\n"
-               "                         [--text-mode] [--set-text-mode=on|off] [--audio]\n");
+               "                         [--text-mode] [--set-text-mode=on|off] [--audio] [--microphone=test]\n");
   return 2;
 }
 
@@ -219,6 +223,12 @@ int main(int argc, char** argv) {
     else if (Flag(a, "--audio", nullptr)) {
       opts.audio = true;
       opts.audio_null_device = true;  // always: this tool never plays a sound
+    }
+    else if (Flag(a, "--microphone", &v)) {
+      if (v != "test") return Usage();  // nor does it open a real microphone
+      opts.microphone = std::make_shared<rdm::SharedMicrophone>(
+          [](const std::string& line) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }, /*test_signal=*/true);
+      opts.microphone_offer = {true, ""};
     }
     else if (Flag(a, "--set-text-mode", &v)) {
       if (v != "on" && v != "off") return Usage();
@@ -339,6 +349,7 @@ int main(int argc, char** argv) {
   const std::string host = c.host;  // opts is moved into the session below
   const bool wanted_desktop = c.request.desktop.has_value();
   rdm::ConnectResult result;
+  const bool microphone = opts.microphone != nullptr;
   auto session = rdm::RemoteSession::Start(std::move(opts), &result);
   if (!session) {
     if (*changed) {
@@ -507,6 +518,15 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(vs.audio_packets), static_cast<unsigned long long>(vs.audio_bytes),
                 static_cast<unsigned long long>(vs.audio_lost), static_cast<unsigned long long>(vs.audio_underruns),
                 vs.audio_buffer_ms, vs.audio_target_ms);
+    std::fflush(stdout);
+  }
+  if (microphone) {
+    rda_viewer_stats vs{};
+    vs.struct_size = sizeof(vs);
+    if (session->ViewerStats(&vs) != RDA_OK) vs = rda_viewer_stats{};
+    const auto state = session->microphone_state();
+    std::printf("microphone: the server says %s; %llu packets, %llu bytes\n", state ? rdm::MicrophoneStateName(*state) : "nothing",
+                static_cast<unsigned long long>(vs.voice_packets), static_cast<unsigned long long>(vs.voice_bytes));
     std::fflush(stdout);
   }
   session->Close();

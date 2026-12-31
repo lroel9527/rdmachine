@@ -5,7 +5,8 @@
 #   make-microphone-driver.sh BIN_DIR OUT_DIR [IDENTITY]
 #
 #   BIN_DIR   the build's bin/, with rdmachine-microphone
-#   IDENTITY  code signing identity (default: "rdmachine Local Signing")
+#   IDENTITY  code signing identity (default: "rdmachine Local Signing");
+#             KEYCHAIN in the environment: the keychain it is in
 #
 # Refuses a driver that could make a sound (check-microphone-driver.sh).
 set -euo pipefail
@@ -27,6 +28,6 @@ ditto --norsrc --noextattr --noqtn "$bin/rdmachine-microphone" "$driver/Contents
 strip -x "$driver/Contents/MacOS/RDMachineMicrophone"
 sed -e "s/@VERSION@/$version/" -e "s/@MIN_MACOS@/$min_macos/" "$here/microphone-Info.plist.in" >"$driver/Contents/Info.plist"
 plutil -lint -s "$driver/Contents/Info.plist"
-codesign --force --sign "$identity" --timestamp=none "$driver"
+codesign --force --sign "$identity" --timestamp=none ${KEYCHAIN:+--keychain "$KEYCHAIN"} "$driver"
 codesign --verify --strict "$driver"
 echo "$driver (version $version, $(lipo -archs "$driver/Contents/MacOS/RDMachineMicrophone"))"

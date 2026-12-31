@@ -85,6 +85,30 @@ NSString* AudioText(const rdm::MediaHostStatus& st) {
   }
 }
 
+// The client's microphone (docs/microphone.md, 5); nil: nothing to say.
+NSString* MicrophoneText(const rdm::MediaHostStatus& st) {
+  const rdm::VirtualMicrophone::Status& m = st.microphone;
+  if (!m.state) return nil;
+  NSString* wrong = m.problem.empty()             ? nil
+                    : m.problem == "no_permission" ? @"客户端没有麦克风权限"
+                    : m.problem == "no_device"     ? @"客户端那台 Mac 没有麦克风"
+                                                   : @"客户端的麦克风打不开";
+  switch (*m.state) {
+    case rdm::MicrophoneState::kNoDriver: return @"麦克风：驱动没有装好";
+    case rdm::MicrophoneState::kOff: return st.view_only ? @"麦克风：没有（只看不控）" : @"麦克风：没有（设置里关了）";
+    case rdm::MicrophoneState::kLoginWindow: return nil;
+    case rdm::MicrophoneState::kAvailable: return @"麦克风：客户端没有打开";
+    case rdm::MicrophoneState::kReady:
+      return wrong ? [NSString stringWithFormat:@"麦克风：没有应用在用（%@）", wrong] : @"麦克风：没有应用在用";
+    case rdm::MicrophoneState::kRecording: {
+      NSString* who = m.recorders.empty() ? @"有应用" : NS(m.recorders);
+      return wrong ? [NSString stringWithFormat:@"麦克风：%@正在用，但是没有声音（%@）", who, wrong]
+                   : [NSString stringWithFormat:@"麦克风：%@正在用", who];
+    }
+  }
+  return nil;
+}
+
 void Copy(NSString* text) {
   NSPasteboard* pb = [NSPasteboard generalPasteboard];
   [pb clearContents];
@@ -128,6 +152,7 @@ void StopApp() {
   NSTextField* _bitrate;
   NSButton* _sendAudio;
   NSButton* _muteLocal;
+  NSButton* _microphone;
   NSTextField* _note;
 }
 
@@ -173,6 +198,7 @@ static NSView* WithHint(NSView* field, NSString* hint) {
   audio.orientation = NSUserInterfaceLayoutOrientationVertical;
   audio.alignment = NSLayoutAttributeLeading;
   audio.spacing = 6;
+  _microphone = [NSButton checkboxWithTitle:@"让这台 Mac 的应用使用客户端的麦克风" target:nil action:nil];
   _note = [NSTextField wrappingLabelWithString:@""];
   _note.textColor = NSColor.systemOrangeColor;
   _note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
@@ -184,6 +210,7 @@ static NSView* WithHint(NSView* field, NSString* hint) {
     @[ [NSTextField labelWithString:@"帧率上限："], WithHint(_fps, @"fps，0 = 默认（60）") ],
     @[ [NSTextField labelWithString:@"码率上限："], WithHint(_bitrate, @"kbps，0 = 默认（8000）") ],
     @[ [NSTextField labelWithString:@"声音："], audio ],
+    @[ [NSTextField labelWithString:@"麦克风："], _microphone ],
   ]];
   grid.rowSpacing = 10;
   grid.columnSpacing = 8;
@@ -216,6 +243,7 @@ static NSView* WithHint(NSView* field, NSString* hint) {
   _sendAudio.state = s.send_audio ? NSControlStateValueOn : NSControlStateValueOff;
   _muteLocal.state = s.mute_local_audio ? NSControlStateValueOn : NSControlStateValueOff;
   _muteLocal.enabled = s.send_audio;
+  _microphone.state = s.take_microphone ? NSControlStateValueOn : NSControlStateValueOff;
   _note.stringValue = overrides.length
                           ? [NSString stringWithFormat:@"这次启动用了命令行参数 %@，对应的设置在退出前以命令行为准。", overrides]
                           : @"保存后服务会用新设置重新开始监听，正在进行的连接会断开。";
@@ -242,6 +270,7 @@ static NSView* WithHint(NSView* field, NSString* hint) {
   s.bitrate_kbps = static_cast<int32_t>(std::clamp<NSInteger>(_bitrate.integerValue, 0, 1000000));
   s.send_audio = _sendAudio.state == NSControlStateValueOn;
   s.mute_local_audio = _muteLocal.state == NSControlStateValueOn;
+  s.take_microphone = _microphone.state == NSControlStateValueOn;
   if (self.onSave) self.onSave(s);
   [_window close];
 }
@@ -435,6 +464,7 @@ static NSImage* RDMWithInputSource(NSImage* symbol, NSImage* badge) {
         action:nullptr];
     [self add:[NSString stringWithFormat:@"键盘语言：%@", InputSourceText(st)] action:nullptr];
     [self add:AudioText(st) action:nullptr];
+    if (NSString* microphone = MicrophoneText(st)) [self add:microphone action:nullptr];
     if (st.input_unavailable) {
       [self add:@"这次连接只能看不能控：没有辅助功能权限" action:@selector(openAccessibility:)];
     }

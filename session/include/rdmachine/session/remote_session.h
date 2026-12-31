@@ -15,7 +15,9 @@
 
 #include "rdmachine/clipboard_sync.h"
 #include "rdmachine/control_client.h"
+#include "rdmachine/microphone_wire.h"
 #include "rdmachine/session/known_hosts.h"
+#include "rdmachine/session/shared_microphone.h"
 
 namespace rdm {
 
@@ -64,6 +66,12 @@ class RemoteSession {
     // player's own read-only check (rda_audio_player_output_muted). Tests
     // set it.
     std::function<int()> output_muted;
+    // This computer's microphone, for the applications over there
+    // (docs/microphone.md): opened when the server says that one records, and
+    // only then. microphone_offer: whether it may, at first
+    // (SetMicrophone). Null: the server never hears of one.
+    std::shared_ptr<SharedMicrophone> microphone;
+    MicrophoneOffer microphone_offer;
     // The session ended from the other side or the network: "server_closed",
     // "connection_lost", "media_lost", or the server's bye reason. Runs on
     // the session's own thread: do not destroy the session from it.
@@ -116,6 +124,15 @@ class RemoteSession {
   // none until it is seen again (kPictureControlMessageType; an older server
   // goes on sending). Said again after a move. Thread-safe.
   void SetPicturePaused(bool paused);
+  // Whether the applications over there may use this computer's microphone:
+  // the user's choice, and why it would give nothing as far as the
+  // application knows ("no_permission": it is then not opened). Said again
+  // after a move. Thread-safe.
+  void SetMicrophone(const MicrophoneOffer& offer);
+  // What the server said of it last (none: nothing yet, or it is older than
+  // 7.7.0), and why this side gives no sound (MicrophoneOffer::problem).
+  std::optional<MicrophoneState> microphone_state() const;
+  std::string microphone_problem() const;
   // Whether the current session plays sound (a player is running).
   bool audio_playing() const;
   // Whether this session asked for sound (Options::audio), and the protocol
@@ -169,8 +186,15 @@ class RemoteSession {
   // A session_ready while the session runs: the session moved. Makes the new
   // picture connection; false if it cannot.
   bool FollowMove(const SessionReady& ready);
-  // Tells the server what is paused, where it does not know it yet (mu_ held).
+  // Tells the server what is paused, and whether there is a microphone for it,
+  // where it does not know it yet (mu_ held).
   void SayPauses();
+  MicrophoneOffer OfferLocked() const;
+  // Opens or closes this side's microphone after what the server said and
+  // what the user wants (mu_ held).
+  void FollowMicrophone();
+  void CheckMicrophone();
+  void SetVoiceBitrate();  // (mu_ held)
   void CheckOutputMuted();
 
   std::string MediaHostAddress() const;
@@ -201,6 +225,9 @@ class RemoteSession {
   bool audio_paused_ = false;    // what the user asked for (SetAudioPaused)
   bool output_muted_ = false;    // this computer's output is muted (thread_ checks)
   bool picture_paused_ = false;  // nobody sees the main picture (SetPicturePaused)
+  MicrophoneOffer microphone_offer_;  // SetMicrophone
+  std::string microphone_fault_;      // what is wrong with it once it is open (thread_ checks)
+  bool text_mode_ = false;            // the data saver: less for the voice too
 
   // The application's messages wait until it has the session, and until it
   // knows of the picture connection they come from. Taken before mu_ (the

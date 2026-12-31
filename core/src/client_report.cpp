@@ -20,6 +20,9 @@ void Read(const json& j, const char* key, double* out) {
   // (NaN and infinity are no JSON; a time is not negative)
   if (auto it = j.find(key); it != j.end() && it->is_number()) *out = std::max(0.0, it->get<double>());
 }
+void ReadSigned(const json& j, const char* key, double* out) {
+  if (auto it = j.find(key); it != j.end() && it->is_number()) *out = std::clamp(it->get<double>(), -1e6, 1e6);
+}
 void Read(const json& j, const char* key, uint64_t* out) {
   if (auto it = j.find(key); it != j.end() && it->is_number_unsigned()) *out = it->get<uint64_t>();
 }
@@ -87,6 +90,12 @@ std::string EncodeClientReport(const ClientReport& r) {
                  {"decode_errors", s.decode_errors},
                  {"keyframes", s.keyframes}};
   }
+  if (r.microphone) {
+    const ClientReport::Microphone& m = *r.microphone;
+    json& o = j["microphone"] = {{"seconds", Tenth(m.seconds)},   {"packets", m.packets},          {"start_ms", Tenth(m.start_ms)},
+                                 {"cancel_ms", Tenth(m.cancel_ms)}, {"first_db", Tenth(m.first_db)}, {"after_db", Tenth(m.after_db)}};
+    if (!m.problem.empty()) o["problem"] = m.problem;
+  }
   return j.dump();
 }
 
@@ -122,7 +131,17 @@ std::optional<ClientReport> DecodeClientReport(const std::string& payload) {
     Read(*it, "decode_errors", &s.decode_errors);
     Read(*it, "keyframes", &s.keyframes);
   }
-  if (!r.who && !r.seen) return std::nullopt;
+  if (auto it = j.find("microphone"); it != j.end() && it->is_object()) {
+    ClientReport::Microphone& m = r.microphone.emplace();
+    Read(*it, "seconds", &m.seconds);
+    Read(*it, "packets", &m.packets);
+    ReadSigned(*it, "start_ms", &m.start_ms);
+    ReadSigned(*it, "cancel_ms", &m.cancel_ms);
+    ReadSigned(*it, "first_db", &m.first_db);
+    ReadSigned(*it, "after_db", &m.after_db);
+    Read(*it, "problem", &m.problem);
+  }
+  if (!r.who && !r.seen && !r.microphone) return std::nullopt;
   return r;
 }
 
@@ -146,6 +165,20 @@ std::string DescribeClientReport(const ClientReport& r) {
     if (s.silences > 0) Add(line, "; server not heard %llu times, %.0f s at most", N(s.silences), s.silent_s);
     if (s.decode_errors > 0) Add(line, "; %llu pictures not decoded", N(s.decode_errors));
     if (s.keyframes > 0) Add(line, "; %llu keyframes asked for", N(s.keyframes));
+  }
+  if (r.microphone) {
+    const ClientReport::Microphone& m = *r.microphone;
+    if (!line.empty()) line += "; ";
+    Add(line, "its microphone was open for %.0f s", m.seconds);
+    if (!m.problem.empty()) Add(line, " (%s)", m.problem.c_str());
+    if (m.start_ms < 0) line += " and gave no sound";
+    else {
+      Add(line, ": first sound after %.0f ms, %.0f dBFS in the first 5 s", m.start_ms, m.first_db);
+      if (m.after_db > -120) Add(line, ", %.0f after", m.after_db);  // (it was open for longer than that)
+      Add(line, ", %llu packets", N(m.packets));
+    }
+    if (m.cancel_ms >= 0) Add(line, ", echo cancelled since %.0f ms", m.cancel_ms);
+    else if (m.start_ms >= 0) line += ", echo not cancelled";
   }
   return line;
 }

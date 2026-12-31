@@ -41,6 +41,7 @@
 #include "rdmachine/session_stats.h"
 #include "rdmachine/session/config_store.h"
 #include "rdmachine/session/remote_session.h"
+#include "rdmachine/session/shared_microphone.h"
 #include "rdmachine/session/system_clipboard.h"
 #include "rdmachine/session/file_progress.h"
 #include "rdmachine/session/system_files.h"
@@ -68,6 +69,8 @@ inline const StatsField kStatsFields[] = {
      @"画面放大到正好 2 倍显示时（比如省流量时用标准分辨率）才有这一行：放大用的方式，和最近一帧放大用的时间。选了像素重复时没有。"},
     {@"input", @"输入法", false},
     {@"response", @"操作到画面", true},  {@"audio", @"声音", false},
+    {@"microphone", @"麦克风", true,
+     @"打开“让远程电脑使用这台 Mac 的麦克风”以后才有这一行：那边有没有应用在用，正在发多少，或者为什么用不了。"},
     {@"traffic", @"流量累计", true},
 };
 
@@ -85,6 +88,22 @@ bool TextMode();
 extern NSString* const kPlaySoundKey;
 extern NSString* const kPlaySoundChanged;
 bool PlaySound();
+// View > 让远程电脑使用这台 Mac 的麦克风 (docs/microphone.md), and how it
+// sounds. Posted for either: kMicrophoneChanged.
+extern NSString* const kShareMicrophoneKey;
+extern NSString* const kCancelEchoKey;
+extern NSString* const kMicrophoneChanged;
+bool ShareMicrophone();
+bool CancelEcho();
+// The one microphone of all sessions, open only while an application on one
+// of the servers records.
+std::shared_ptr<rdm::SharedMicrophone> TheMicrophone();
+// What a session offers its server now: the setting, and whether macOS lets
+// this application have the microphone.
+rdm::MicrophoneOffer MicrophoneOfferNow();
+// Whether it does. macOS asks the user the first time; after that it is known
+// at once. `then` runs on the main thread.
+void AskForMicrophone(void (^then)(bool allowed));
 extern NSString* const kObserveChanged;
 extern bool gObserveOnly;  // main thread
 extern NSString* const kTextModeStandardResolutionKey;

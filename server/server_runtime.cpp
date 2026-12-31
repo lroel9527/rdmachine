@@ -14,6 +14,7 @@ ServerSettings SettingsOverrides::Apply(ServerSettings s) const {
   if (bitrate_kbps) s.bitrate_kbps = *bitrate_kbps;
   if (send_audio) s.send_audio = *send_audio;
   if (mute_local_audio) s.mute_local_audio = *mute_local_audio;
+  if (take_microphone) s.take_microphone = *take_microphone;
   return s;
 }
 
@@ -31,6 +32,7 @@ std::string SettingsOverrides::Describe() const {
   add(bitrate_kbps.has_value(), "--bitrate-kbps");
   add(send_audio.has_value(), "--audio");
   add(mute_local_audio.has_value(), "--mute-local");
+  add(take_microphone.has_value(), "--microphone");
   return out;
 }
 
@@ -94,6 +96,14 @@ bool ServerRuntime::StartLocked(const ServerSettings& saved, std::string* error)
   // window, where no third-party input method runs.
   if (!options_.login_window && !ime_) ime_ = SystemImeBridge(options_.log);
   mo.ime = options_.login_window ? nullptr : ime_;
+  // The microphone applications here see (docs/microphone.md): one for the
+  // life of this process, so a client that was cut off finds it again.
+  if (!microphone_) {
+    microphone_ = std::make_shared<VirtualMicrophone>(
+        options_.login_window ? MicrophoneDeviceFactory() : SystemMicrophoneDevice(), options_.log);
+  }
+  mo.microphone = microphone_;
+  mo.take_microphone = s.take_microphone;
   mo.input_icon_badge = options_.menu_bar && !options_.login_window;
   mo.log = options_.log;
   if (!options_.test_password.empty() && !agent_mode()) {

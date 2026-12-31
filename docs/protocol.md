@@ -247,6 +247,29 @@ rdmachine 的客户端和服务端之间有两条连接：
 
 实现：`core/include/rdmachine/audio_control.h`（消息）；服务端在 `MediaHost`（`StartSession`、`OnMessage`、`StatsLoop`、`EndSession`）；客户端在 `RemoteSession`（`Options::audio`、`SetAudioPaused`，播放器跟着 viewer 建和拆）和 `client/app_delegate.mm`（`togglePlaySound:`）和 `client/remote_window.mm`（浮窗的“声音”一项）。测试：`core/tests/test_audio_control.cpp`、`test_messages.cpp`、`test_server_session.cpp`（`SoundOnlyFromRevision3`）、`session/tests/test_media_e2e.cpp`（`MediaE2EAudio.*`）、`test_daemon_e2e.cpp`（`SoundGoesThroughTheDaemonAndFollowsTheMove`）、`tools/smoke_test.sh`。
 
+## 麦克风
+
+7.7.0，设计和取舍见[麦克风](microphone.md)。客户端这台 Mac 的麦克风，给被控 Mac 上的应用用：那边多一个“RDMachine 麦克风”。语音走 rdaccel 的数据报（`rda_viewer_submit_voice`，3.11.0），这里只有两条消息，都是 rdaccel 应用消息、JSON，走主画面的连接。
+
+- **`0x10019` 给不给**（`RDA_MSG_USER_FIRST + 0x19`，`kMicrophoneOfferMessageType`），客户端到服务端：`{"on":true}`；用不了时带原因 `{"on":true,"problem":"no_permission"}`（或 `no_device`、`failed`）。菜单 显示 → 让远程电脑使用这台 Mac 的麦克风，默认关；关着就不发。每条新的画面连接重新说一次，变了再说。
+- **`0x1001A` 现在怎么样**（`RDA_MSG_USER_FIRST + 0x1A`，`kMicrophoneStateMessageType`），服务端到客户端：`{"state":"recording"}`。画面连上时说一次，之后变了才说。
+
+| `state` | 意思 | 客户端做什么 |
+| --- | --- | --- |
+| `no_driver` | 驱动没装，或系统没有加载它 | 浮窗说明 |
+| `off` | 服务端设置关了，或这次会话只看不控 | 浮窗说明 |
+| `login_window` | 在登录窗口 | 等桌面 |
+| `available` | 可以用，客户端还没有给 | |
+| `ready` | 麦克风在了，没有应用在录 | 麦克风关着 |
+| `recording` | 有应用在录 | 打开麦克风，开始发 |
+
+- **按需打开**：只有收到 `recording`、用户打开了这一项并且有权限时，客户端才打开麦克风；别的状态（包括不认识的）都关着。应用停下 1 秒后服务端才说 `ready`：换个设置常常是关了马上再开。
+- **断线**：服务端把麦克风和桌面一起留 2 分钟，送静音。接上后 5 秒内客户端没有说 `on`，就拿掉。
+- **新旧版本**：旧服务端不发 `0x1001A`，客户端就知道它没有；旧客户端不发 `0x10019`，服务端不启动任何东西。协议修订不变。
+- **关掉以后**，客户端把这一次的数字放在 `0x10018` 的 `microphone` 里报一次（见“客户端的情况”）。
+
+实现：`core/include/rdmachine/microphone_wire.h`（消息和浮窗的那一行）；服务端 `VirtualMicrophone`（`session/`）和 `MediaHost`；客户端 `RemoteSession`（`SetMicrophone`）、`SharedMicrophone`（`session/`）、`client/app_delegate.mm`（`toggleShareMicrophone:`）、`client/remote_window.mm`。测试：`core/tests/test_microphone_wire.cpp`、`session/tests/test_virtual_microphone.cpp`、`test_remote_session.cpp`、`test_media_e2e.cpp`（`MediaE2EMicrophone.*`）。
+
 ## 守护进程和 agent
 
 装成服务（`rdmachine-service install`）以后，被控 Mac 上的服务端分成三份同一个程序（`RDMachine Server.app` 里的 `rdmachine-server`）：
@@ -432,6 +455,12 @@ data 和 list 走批量通道，节奏见上。几个 fetch 按到的先后一�
 | `silences`、`silent_s` | 几秒钟听不到服务端的次数，最长多少秒 |
 | `decode_errors` / `keyframes` | 解不开的画面 / 要过的关键帧 |
 
+- **`microphone`**（7.7.0）：给那边用的麦克风关上时说一次，这一次开了多久、发了多少包（20 毫秒一包）、打开后多少毫秒有声音、多少毫秒后开始消除回声（负数：没有）、前 5 秒和之后的平均响度（dBFS）。只有数字，不含声音。
+
+```json
+{"microphone":{"seconds":35.2,"packets":1760,"start_ms":310,"cancel_ms":3200,"first_db":-31.5,"after_db":-28}}
+```
+
 - **服务端日志**：`client: RDMachine 7.6.2 (218), macOS 27.3, window 1408x880 at 2x, full screen; back 14 s after connection_lost`，`client: 60 s: 512 pictures came, 498 shown 4 ms after coming (at most 31), …`。`session started` 那一行另有 `client 7.6.0` 这样的版本号，取自 `hello`，所以更早的客户端也看得出来。
 
 实现：`core/include/rdmachine/client_report.h`（消息和日志的写法）；客户端 `client/report_book.h`（什么时候该报、报什么）和 `client/remote_window.mm`；服务端在 `MediaHost::OnMessage`。测试：`core/tests/test_client_report.cpp`、`client/tests/test_report_book.cpp`、`client/tests/test_window_input.mm`（`WindowReport`），`session/tests/test_media_e2e.cpp`（`MediaE2ELog`）。
@@ -464,6 +493,6 @@ data 和 list 走批量通道，节奏见上。几个 fetch 按到的先后一�
 
 以前在这里列为“以后会加”的，现在的状态（见[决定](decisions.md)的“范围收口”“保持登录”“便捷优先”）：
 
-- 已经做了：登录窗口和锁屏时的连接、会话迁移（3.0）；断线后自动重连（3.1）；多块屏的桌面（4.0，“扩展桌面”）。
-- 不做：公钥登录（`enroll_key`、`auth` 的 `key` 方式，改成了记住密码）；被控端审批弹窗、双因素认证；在服务端几块真实显示器之间切换（选了扩展桌面）；隐私屏；TCP 上的声音；客户端麦克风传到被控端；换网络不断线的连接 ID（Tailscale 的地址不随网络变）。
+- 已经做了：登录窗口和锁屏时的连接、会话迁移（3.0）；断线后自动重连（3.1）；多块屏的桌面（4.0，“扩展桌面”）；客户端麦克风传到被控端（7.7，“麦克风”）。
+- 不做：公钥登录（`enroll_key`、`auth` 的 `key` 方式，改成了记住密码）；被控端审批弹窗、双因素认证；在服务端几块真实显示器之间切换（选了扩展桌面）；隐私屏；TCP 上的声音；换网络不断线的连接 ID（Tailscale 的地址不随网络变）。
 - 6.0.0 删掉的：画面的 TCP 备用通道、配对码登录、视频编码设置（H.264）、Linux 支持、dmg 和 zip 打包。
