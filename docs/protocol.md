@@ -391,7 +391,7 @@ data 走 rdaccel 1.10 的批量通道（`rda_*_send_bulk_message`）：排在画
  "audio":"on","audio_kbps":162.5}
 ```
 
-速率由 `LiveStatsSampler` 从 rdaccel 的累计计数算出；`rtt_ms`、`bandwidth_kbps` 为 0、丢包为负数表示还没有测量。丢包是真正丢失的包：rdaccel 判定丢失并重传、之后又没有收到原包确认的（`packets_lost - packets_spurious`，rdaccel 1.3），只是晚到的不算。浮窗显示哪些项、背景透明度由客户端菜单 View → Statistics 决定，服务端总是发全部字段。`transport` 固定是 `udp`（6.0 以前的客户端要显示它）。浮窗的“流量累计”不在报告里：客户端自己数收到的字节（`RemoteSession::BytesReceived`，rdaccel 的载荷，不含包头和重传）。
+速率由 `LiveStatsSampler` 从 rdaccel 的累计计数算出；`bitrate_kbps` 是网络上实际发出的，重发和丢包保护的包都算（7.6，以前只算有效数据）；`rtt_ms`、`bandwidth_kbps` 为 0、丢包为负数表示还没有测量。丢包是真正丢失的包：rdaccel 判定丢失并重传、之后又没有收到原包确认的（`packets_lost - packets_spurious`，rdaccel 1.3），只是晚到的不算。浮窗显示哪些项、背景透明度由客户端菜单 View → Statistics 决定，服务端总是发全部字段。`transport` 固定是 `udp`（6.0 以前的客户端要显示它）。浮窗的“流量累计”不在报告里：客户端自己数收到的字节（`RemoteSession::BytesReceived`，rdaccel 的载荷，不含包头和重传）。
 
 修订 3 加了声音的两项（旧客户端忽略）：`audio` 是声音的状态：`off`（这次会话没有声音）、`starting`、`on`（正在传）、`silent`（在传，但被控 Mac 现在没声音，一个包都不发）、`paused`（客户端暂停了）、`no_permission`（服务端没有“系统声音录制”权限）、`failed`（采集失败，rdaccel 每 2 秒再试）；`audio_kbps` 是最近一秒声音的码率，和 `bitrate_kbps` 同一个口径（也算在 `bitrate_kbps` 里）。Mac 客户端浮窗的“声音”一项（默认不显示）：`Audio: 96 kbps · buffer 32 ms · lost 0.1%`、`Audio: silent`、`Audio: paused`、`Audio: off (server setting)`、`Audio: off (server needs the System Audio Recording permission)`、`Audio: off (login window)`、`Audio: off (over TCP there is no sound)`、`Audio: off (reconnect to hear sound)`（这次连接开始时菜单里关着声音，后来打开了）、`Audio: off (older server)`（只在协商出的修订低于 3 时）；码率来自服务端，缓冲和丢失来自本机的 `rda_viewer_stats`。
 

@@ -43,10 +43,11 @@ std::function<bool(const std::string&)> TrustWithKnownHosts(
 
 namespace {
 
+// What came over the network for it, resends and parities included.
 uint64_t ReceivedBy(const rda_viewer* v) {
   rda_viewer_stats st{};
   st.struct_size = sizeof(st);
-  return v && rda_viewer_get_stats(v, &st) == RDA_OK ? st.bytes_received : 0;
+  return v && rda_viewer_get_stats(v, &st) == RDA_OK ? st.wire_bytes_received : 0;
 }
 
 rda_status SendTo(rda_viewer* v, uint32_t type, const std::string& payload) {

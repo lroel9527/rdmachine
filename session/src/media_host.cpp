@@ -1273,6 +1273,18 @@ void MediaHost::LogInput() {
   Log(line);
 }
 
+// What the session took on the network, for the log. The parities (rdaccel's
+// protection on a path that loses packets) show nowhere else.
+void MediaHost::LogTraffic(rda_host* host) {
+  rda_host_stats s{};
+  s.struct_size = sizeof(s);
+  if (rda_host_get_stats(host, &s) != RDA_OK || s.packets_sent == 0) return;
+  const uint64_t lost = s.packets_lost - std::min(s.packets_lost, s.packets_spurious);
+  Log("sent " + FormatTraffic(s.wire_bytes_sent) + " over the network, " + FormatTraffic(s.bytes_sent) +
+      " of it pictures, text and sound; " + std::to_string(s.packets_sent) + " packets, " + std::to_string(lost) +
+      " lost, " + std::to_string(s.fec_parity_sent) + " parities");
+}
+
 void MediaHost::StopStats() {
   {
     std::lock_guard s(stats_mu_);
@@ -1680,6 +1692,7 @@ void MediaHost::EndSession(SessionEnd how) {
     // back before anything else goes.
     if (audio_) rda_host_stop_audio(host);
     audio_ = false;
+    LogTraffic(host);
     // Destroy the host under the lock so StartSession cannot bind the port
     // before it is free again.
     rda_host_destroy(host);

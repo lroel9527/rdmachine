@@ -12,7 +12,7 @@ rda_host_stats Sample(uint64_t frames, uint64_t bytes, uint64_t sent, uint64_t l
   s.struct_size = sizeof(s);
   s.frames_encoded = frames;
   s.frames_captured = frames * 2;
-  s.bytes_sent = bytes;
+  s.wire_bytes_sent = bytes;
   s.packets_sent = sent;
   s.packets_lost = lost;
   s.rtt_us = 12'500;
@@ -91,7 +91,7 @@ TEST(LiveStats, SoundBitrateIsPartOfTheTotal) {
   rda_host_stats a = Sample(0, 0, 0, 0);
   sampler.Update(a, t0);
   rda_host_stats b = Sample(60, 100'000, 500, 0);
-  b.audio_bytes = 20'000;  // also in bytes_sent
+  b.audio_bytes = 20'000;  // also in what went out
   LiveStats s = sampler.Update(b, t0 + 1s);
   EXPECT_DOUBLE_EQ(s.bitrate_kbps, 800);
   EXPECT_DOUBLE_EQ(s.audio_kbps, 160);

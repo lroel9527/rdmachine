@@ -229,6 +229,7 @@ class MediaHost : public ServerDelegate {
   void TypeLogin(std::string username, std::string password, bool type_name, bool at_login_window);
   void StopTypeLogin();
   void LogInput();  // the input summary line, if anything came since the last
+  void LogTraffic(rda_host* host);
   void Inject(const rda_input_event& ev);
   // A key or a click from the client (transport thread): injected and counted.
   void InjectInput(const rda_input_event& ev);
